@@ -3,6 +3,7 @@ import type { BiliWatchLedger } from './channels/bili-watch.ts';
 
 export type IdleVideo = { bvid: string; title: string; duration: number; subtitles?: string };
 export type IdleVideoMenu = { discover: IdleVideo[]; rewatch: IdleVideo[] };
+export type WatchInterest = { watchId: string; at: string; title: string; text: string };
 
 export interface IdleOpportunity {
   id: string;
@@ -11,6 +12,7 @@ export interface IdleOpportunity {
   account: BiliReadClient;
   modes: string[];
   qqAccount: string;
+  watchInterest?: WatchInterest;
 }
 
 export interface IdleHistory {
@@ -18,6 +20,7 @@ export interface IdleHistory {
   day?: string;
   cues?: string[];
   lastWatch?: { bvid: string; title: string; choice: 'discover' | 'rewatch'; reason: string };
+  watchInterest?: WatchInterest;
   qzoneDay?: string;
   qzoneText?: string;
 }

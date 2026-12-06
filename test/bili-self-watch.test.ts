@@ -33,6 +33,7 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}, option
     tools(): Array<{name: string; handler(args: Record<string, unknown>): Promise<string>}>;
     probeLastUser(now: number): number | null;
     offerIdleActivity(now: Date): Promise<void>;
+    invokeBiliPanel(method: string, args: unknown[]): Promise<{ history: Array<{ bvid: string; at: string; time: string }> }>;
     oneBot: import('../src/channels/onebot.ts').OneBotChannel;
     maybeProactiveInner(now: Date): Promise<boolean>;
     toolBiliFrames(...args: unknown[]): Promise<unknown>;
@@ -107,6 +108,97 @@ test('闲下来能在主动联系关闭时仍独立发现新片', async (t) => {
   assert.equal(w.state.pendingTrigger, null);
   assert.deepEqual(events.map((event) => event.type), ['bili.watch']);
   assert.match(events[0].text, /一段可以交给鱼鱼的字幕/);
+});
+
+test('面板可离线查看每次自己看的记录及本地时间，账号历史保留独立入口', async (t) => {
+  const { w, watch } = fixture(t);
+  await watch(NOW, OLD);
+  const earlier = new Date(+NOW - 60_000).toISOString();
+  w.biliWatch.record({ ...OLD, at: earlier, via: 'self' });
+  w.biliWatch.record({ ...NEW, at: NOW.toISOString(), via: 'tool' });
+  const account = t.mock.method(w.bili, 'history', async () => [{
+    ...NEW, author: NEW.owner, progress: 300, at: '2026-11-25T16:02:00Z',
+  }]);
+  const own = await w.invokeBiliPanel('history', [20, 'self']);
+  assert.equal(account.mock.callCount(), 0);
+  assert.deepEqual(own.history.map(({ bvid, time }) => [bvid, time]), [
+    [OLD.bvid, '2026-11-26 14:00'], [OLD.bvid, '2026-11-26 13:59'],
+  ]);
+  assert.equal(own.history[0].at, NOW.toISOString());
+
+  const remote = await w.invokeBiliPanel('history', [20]);
+  assert.equal(account.mock.callCount(), 1);
+  assert.equal(remote.history[0].bvid, NEW.bvid);
+  assert.equal(remote.history[0].time, '2026-11-26 00:02');
+});
+
+test('看完留下的私人兴趣能跨日和重启续上，确实看完时才消掉', async (t) => {
+  const { w, events, watch, makeWorld, host } = fixture(t);
+  await watch(NOW, OLD);
+  const review = w.tools().find(tool => tool.name === 'bili_watch_review')!;
+  const watchId = events[0].meta?.watchId;
+  const idea = '想找潮汐纪录片的第二集';
+  assert.match(await review.handler({ watch_id: watchId, decision: 'private', next_interest: idea }), /下次/);
+  assert.match(await review.handler({ watch_id: watchId, decision: 'private', next_interest: '过期的重复调用' }), /已经决定/);
+  assert.equal(w.state.pendingTrigger, null);
+  assert.equal(w.state.biliWatchReviews.length, 0);
+
+  w.memoryStore.close();
+  const next = makeWorld();
+  t.after(() => next.memoryStore.close());
+  next.host = host;
+  Object.assign(next.state, { agenda: [], sleeping: false, energy: 70 });
+  t.mock.method(next, 'probeLastUser', () => NOW.getTime() - 45 * 60_000);
+  t.mock.method(next.bili, 'history', async () => [{ ...OLD, author: OLD.owner, at: NOW.toISOString(), progress: 500 }]);
+  const related = { ...NEW, title: '潮汐纪录片第二集', duration: '08:00' };
+  t.mock.method(next.bili, 'popular', async () => [NEW]);
+  const search = t.mock.method(next.bili, 'search', async () => [related]);
+  t.mock.method(next.bili, 'hasSubtitleTrack', async () => true);
+  const video = { ...NEW, title: related.title, aid: 2, cid: 2, desc: '', pubdate: 0, pic: '', pages: [], stat: {} };
+  const info = t.mock.method(next.bili, 'info', async () => video);
+  t.mock.method(next.bili, 'subtitles', async () => [{ from: 0, to: 2, text: '潮汐的第二个故事' }]);
+  t.mock.method(next.bili, 'comments', async () => []);
+  const notices: Event[] = [];
+  t.mock.method(host, 'pushEvent', async (event: Event) => {
+    notices.push(event);
+    return { cursor: notices.length, contextDelivery: 'deliver' };
+  });
+  const decide = next.tools().find(tool => tool.name === 'companion_idle_decide')!;
+  async function offer(days: number) {
+    const now = new Date(+NOW + days * 86_400_000);
+    t.mock.timers.setTime(+now);
+    await next.offerIdleActivity(now);
+    const event = notices.filter(item => item.type === 'companion.idle').at(-1)!;
+    return event;
+  }
+  const first = await offer(1);
+  assert.match(first.text, new RegExp(idea));
+  assert.match(first.text, /新视频 discover/);
+  assert.match(first.text, /看过的旧视频 rewatch/);
+  assert.equal(search.mock.callCount(), 0, '仅提供兴趣时不自动搜');
+  await decide.handler({ opportunity: first.meta?.opportunity, action: 'skip' });
+  const second = await offer(2);
+  assert.match(second.text, new RegExp(idea));
+  await decide.handler({ opportunity: second.meta?.opportunity, action: 'find_new', query: '潮汐纪录片' });
+  const choice = { action: 'discover', bvid: NEW.bvid, mode: 'text', continue_interest: true };
+  info.mock.mockImplementationOnce(async () => ({ ...video, duration: 0 }));
+  assert.match(await decide.handler({ ...choice, opportunity: second.meta?.opportunity }), /无法观看/);
+  const third = await offer(3);
+  assert.match(third.text, new RegExp(idea));
+  assert.match(await decide.handler({ ...choice, opportunity: third.meta?.opportunity }), /已看完/);
+  assert.doesNotMatch((await offer(4)).text, new RegExp(idea));
+  assert.equal(next.state.pendingTrigger, null);
+});
+
+test('鱼鱼留下的兴趣七天后过期，上次观看记录仍供参考', async (t) => {
+  const { w, watch, events, invite } = fixture(t);
+  await watch(NOW, OLD);
+  const review = w.tools().find(tool => tool.name === 'bili_watch_review')!;
+  await review.handler({ watch_id: events[0].meta?.watchId, decision: 'private', next_interest: '看看有没有番外' });
+  const stale = await invite(new Date(+NOW + 7 * 86_400_000));
+  assert.ok(stale);
+  assert.doesNotMatch(stale.text, /看看有没有番外/);
+  assert.match(stale.text, /上次你自己选的是/);
 });
 
 test('鱼鱼明确点名重看历史并记录为自动观看', async (t) => {
@@ -333,6 +425,7 @@ test('只列新旧候选，等鱼鱼选；可跳过，同一空闲重启后也�
   const offer = (await invite(NOW))!;
   assert.match(offer.text, /新视频 discover：.*怎样烤面包/);
   assert.match(offer.text, /看过的旧视频 rewatch：.*潮汐和月亮/);
+  assert.doesNotMatch(offer.text, /想继续的念头/);
   assert.equal(info.mock.callCount(), 0);
   await decide(offer, { action: 'skip', reason: '想趴一会儿' });
   assert.match(await decide(offer, { action: 'rewatch', bvid: OLD.bvid, mode: 'text' }), /已结束/);
@@ -369,7 +462,7 @@ test('不用 B站或主动联系也能写生活手记；同一次选择不能重
   const { w, invite, decide, dataDir, events } = fixture(t, { biliChannelEnabled: false });
   const offer = (await invite(NOW))!;
   assert.doesNotMatch(offer.text, /新视频 discover|qzone：/);
-  const args = { action: 'journal', text: '窗边刚飞来一只麻雀，待了一会儿。' };
+  const args = { action: 'journal', text: '窗边刚飞来一只麻雀。\n\n待了一会儿。' };
   await Promise.all([decide(offer, args), decide(offer, args)]);
   const rows = readFileSync(join(dataDir, 'private-companion', 'journal.jsonl'), 'utf8').trim().split('\n');
   assert.equal(rows.length, 1);

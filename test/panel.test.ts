@@ -60,6 +60,50 @@ test('dashboard 返回此刻/关系/模型/时间线', async () => {
   assert.equal((dash.memory as Record<string, unknown>).records, 2);
 });
 
+test('日记按部署时区分页，旧记录和当天追记都保留完整原文', async (t) => {
+  const now = new Date('2026-12-06T23:58:00+08:00');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const dataDir = mkdtempSync(join(tmpdir(), 'companion-journal-'));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const dir = join(dataDir, 'private-companion');
+  mkdirSync(dir, { recursive: true });
+  const yesterday = { ts: '2026-12-05T15:59:00.000Z', kind: '梦', text: '昨天的梦' };
+  const morning = { ts: '2026-12-05T16:01:00.000Z', kind: '日记', text: '今天第一笔\n原来的第二行' };
+  const legacy = Array.from({ length: 6 }, (_, index) => ({
+    ts: `2026-12-06T0${index}:00:00.000Z`, kind: '生活手记', text: `旧手记 ${index}`,
+  }));
+  writeFileSync(join(dir, 'journal.jsonl'), [yesterday, morning, ...legacy].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  const w = create({
+    id: 'companion', cfg: { ...defaults(), enabled: true }, timezone: 'Asia/Shanghai', dataDir, botDir: dataDir,
+  } as never) as unknown as ReturnType<typeof world>;
+  const journal = w.tools().find(tool => tool.name === 'companion_journal')!;
+  const original = '看完了第二集。\n\n  接着记一笔。';
+  await journal.handler({ action: 'write', text: original });
+  const dashboard = await w.invokeMemoryPanel('life', 'dashboard', []);
+  const page = dashboard.journalDay as { date: string; older: string; newer: string | null; entries: Array<{ ts: string; time: string; text: string }> };
+  assert.equal(page.date, '2026-12-06');
+  assert.equal(page.older, '2026-12-05');
+  assert.equal(page.newer, null);
+  assert.equal(page.entries.length, 8);
+  assert.deepEqual(page.entries.map(({ text }) => text), [morning.text, ...legacy.map(entry => entry.text), original]);
+  assert.equal(page.entries[0].time, '00:01');
+  assert.equal(page.entries.at(-1)?.ts, now.toISOString());
+  const oldPage = await w.invokeMemoryPanel('life', 'journal_day', [page.older]);
+  assert.equal(oldPage.newer, page.date);
+  assert.deepEqual((oldPage.entries as Array<{ text: string }>).map(entry => entry.text), [yesterday.text]);
+
+  const today = String(await journal.handler({ action: 'today' }));
+  assert.ok(today.includes(morning.text) && today.includes(original));
+  assert.ok(!today.includes(yesterday.text));
+  t.mock.timers.tick(2 * 60_000);
+  assert.equal(String(await journal.handler({ action: 'today' })), '今天还没有日记。');
+  await journal.handler({ action: 'write', kind: '生活手记', text: '新一天的第一笔' });
+  const after = await w.invokeMemoryPanel('life', 'dashboard', []);
+  assert.equal((after.journalDay as typeof page).date, '2026-12-07');
+  assert.equal((after.journalDay as typeof page).entries.length, 1);
+  assert.ok(String(await journal.handler({ action: 'read', limit: 1 })).includes('新一天的第一笔'));
+});
+
 test('constellation 返回节点/边，并且包含人物节点', async () => {
   const w = world();
   w.memoryStore.add(person);

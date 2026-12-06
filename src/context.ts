@@ -65,9 +65,8 @@ export function contextSignature(input: ContextInput): string {
     Date.parse(state.restUntil) > now.getTime(),
     agendaText(state.agenda, p),
     profileText(profile, input.profileKey),
-    input.journal.map(entry => [entry.ts, entry.kind, entry.text.slice(0, 80)]),
     memory?.rules.slice().sort(),
-    // 滚动摘要、派生近况与渠道切换只影响下一份正文，不单独投递。
+    // 滚动摘要、派生近况、日记追记与渠道切换只影响下一份正文。
     memory?.stableModel || memory?.person,
     memory?.echo,
     memory?.followup,

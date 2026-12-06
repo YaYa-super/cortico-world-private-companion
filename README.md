@@ -5,7 +5,7 @@
 > 把 AstrBot 插件 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（中文名同样是「我会永远陪着你」）里
 > **“有自己的生活、会在合适的时候主动开口”** 这套机制，独立实现成 Coopanion 的 World 扩展。
 
-npm：`cortico-world-private-companion` · 当前 `0.10.1`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
+npm：`cortico-world-private-companion` · 当前 `0.11.0`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
 
 ## 致谢与来源
 
@@ -72,6 +72,8 @@ python src/channels/setup-local-asr.py --data-dir "D:/Coopanion/data/home/compan
 
 QQ 和 B站都可以单独关闭；只开记忆也完整可用，打开通道后才多出这层联动。
 
+鱼鱼自己看完 B 站视频后，可以留一句只给下次空闲时参考的想法，例如想找同系列的下一集。七天内遇到新的空闲机会时，鱼鱼可以续上这件事，也可以挑新片、重看旧片或休息。确实接着看并完成观感投递后，这条想法会收起。
+
 ## 它做什么 / 不做什么
 
 | 机制 | 这里有 | 说明 |
@@ -84,7 +86,7 @@ QQ 和 B站都可以单独关闭；只开记忆也完整可用，打开通道后
 | 可视化面板 | ✅ | 「记忆」（`life`，只读）：此刻、整行一天时间条（事件带文字标签）、主动联系决策、3D 记忆星图、全库搜索、概览/最近记忆、合并摘要/撤销合并、心理活动筛选、关系与用户模型；旧记忆面板已下线，导入审核继续走 CLI |
 | 用户模型 | ✅ | 从记忆推导「我对他的理解」（身份/偏好/作息/近况/心情/假设），有内容时替代人物摘要；假设带「也许」 |
 | 关系卡 | ✅ | 称呼、关系、生日、备注；支持多 key，模型可读写 |
-| 日记 | ✅ | 模型自己写，最近一条进对话上下文 |
+| 日记 | ✅ | 按部署时区一天一页，每笔保留原文和时间，可翻阅旧日记。鱼鱼可以先读当天内容再追记。 |
 | 内置记忆 | ✅ | 原始事件层 + 六类派生记录（episode/fact/person/thread/self/rule）；BM25（CJK 2-gram）+ 新近度 + 重要度 + 身份信息；规则常驻、人物摘要、工作记忆、情绪回声；完全重复与近似重复去重 |
 | 复习与遗忘 | ✅ | `useCount` 强化 + 自适应半衰期；夜间复习队列；相似 episode 合并成摘要（原文归档、`mergedFrom` 可回查） |
 | 胡思乱想 | ✅ | 空闲时基于人物/约定/最近经历写低权重 `episode`（tag `musing`），每天 1-2 次；不进默认上下文，可检索 |
@@ -105,7 +107,7 @@ QQ 和 B站都可以单独关闭；只开记忆也完整可用，打开通道后
 ```powershell
 cd "D:\Coopanion\data\extensions"
 # package.json → dependencies 加：
-#   "cortico-world-private-companion": "^0.10.1"
+#   "cortico-world-private-companion": "^0.11.0"
 node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-frozen-lockfile
 ```
 
@@ -170,7 +172,7 @@ node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-fr
 - `companion_state` — 读/改自己的状态
 - `companion_agenda` — 读/改今日节目单
 - `companion_profile` — 读/写关系卡（`action=list` 列出所有卡）
-- `companion_journal` — 写/读日记
+- `companion_journal` — `today` 读当天，`write` 追记一笔，`read` 读最近几笔
 - `companion_remember` — 写入记忆：`episode`（可带 `userEmotion`）/ `fact` / `person` / `thread` / `self` / `rule`；`tags: ["musing"]` 表示胡思乱想；`subjectKey` 用于同一事实/话头的新旧版本归并
 - `companion_thread` — 收尾/更新未完成话头（`done` / `cancel` / `update`），配合 follow-up 复核
 - `companion_recall` — 在记忆库里检索（记录 + 最近捕获的对话；`includeArchived` 可翻合并前的原文）

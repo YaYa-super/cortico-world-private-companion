@@ -346,6 +346,15 @@ const CSS = `
 .cp-ev .tag{font-size:8px;background:#fffdf8;border:1px solid var(--line);border-radius:4px;padding:0 3px;margin-right:3px;color:var(--muted)}
 .cp-empty{color:var(--muted);font-size:11px;padding:14px 4px;text-align:center}
 .cp-err{color:#a4442f;font-size:11px;padding:8px 0}
+.cp-journal{margin-top:13px}
+.cp-journal-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-bottom:8px}
+.cp-journal-date{font-size:15px;font-weight:700;margin:0}
+.cp-journal-nav{display:flex;align-items:center;gap:6px}
+.cp-journal-nav button:disabled{opacity:.45;cursor:default}
+.cp-journal .cp-err:empty{display:none}
+.cp-journal-entry{display:grid;grid-template-columns:76px minmax(0,1fr);gap:12px;padding:10px 2px;border-top:1px solid var(--line)}
+.cp-journal-entry time{display:block;color:var(--muted);font-variant-numeric:tabular-nums;font-size:11px;margin-bottom:3px}
+.cp-journal-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 /* memory */
 .cp-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
 .cp-input{background:#faf5ea;border:1px solid #eee5d4;border-radius:8px;padding:5px 9px;font-size:11px;color:var(--ink);min-width:180px}
@@ -593,6 +602,8 @@ return {
         }
 
         let dash = null;
+        let journalArchive = null;
+        let journalLoading = false;
         let graph = null;
         let selectedId = null;
         let hoverId = null;
@@ -953,16 +964,61 @@ return {
         }
 
         function renderJournal(d) {
-          const card = section('最近日记');
-          const list = el('div');
-          for (const entry of [...(d.journal || [])].reverse()) {
-            const line = el('div', 'cp-ev');
-            line.style.marginBottom = '6px';
-            line.textContent = new Date(entry.ts).toLocaleDateString('zh-CN') + ' · ' + entry.kind + ' · ' + entry.text;
-            list.append(line);
+          const card = section('日记');
+          card.classList.add('cp-journal');
+          const latest = d.journalDay;
+          const page = latest?.date && (journalArchive || latest);
+          if (!page) {
+            card.append(el('div', 'cp-empty', '还没有日记。'));
+            return card;
           }
-          if (!list.childNodes.length) list.append(el('div', 'cp-empty', '还没有日记。'));
-          card.append(list);
+          const heading = el('div', 'cp-journal-head');
+          const date = el('h3', 'cp-journal-date', page.date === d.now?.date ? `今天 · ${page.date}` : page.date);
+          const nav = el('nav', 'cp-journal-nav');
+          nav.setAttribute('aria-label', '日记翻页');
+          const notice = el('div', 'cp-err');
+          notice.setAttribute('role', 'status');
+          const older = el('button', 'cp-chip', '前一页');
+          const newer = el('button', 'cp-chip', '后一页');
+          older.type = newer.type = 'button';
+          const syncButtons = () => {
+            older.disabled = journalLoading || !page.older;
+            newer.disabled = journalLoading || !(page.newer || page.date < (dash?.journalDay?.date ?? page.date));
+          };
+          async function openDay(target) {
+            if (!target || journalLoading) return;
+            journalLoading = true;
+            syncButtons();
+            notice.textContent = '';
+            try {
+              const result = await ctx.invoke('journal_day', [target]);
+              journalArchive = result.date === dash?.journalDay?.date ? null : result;
+            } catch {
+              notice.textContent = '日记读取失败，请再试一次。';
+              return;
+            } finally {
+              journalLoading = false;
+              syncButtons();
+            }
+            if (current === 'bond') renderBond();
+            if (current === 'now') renderNow();
+          }
+          older.addEventListener('click', () => void openDay(page.older));
+          newer.addEventListener('click', () => void openDay(page.newer || dash?.journalDay?.date));
+          syncButtons();
+          nav.append(older, newer);
+          heading.append(date, nav);
+          card.append(heading);
+          for (const entry of page.entries) {
+            const row = el('article', 'cp-journal-entry');
+            const aside = el('div');
+            const time = el('time', '', entry.time);
+            time.dateTime = entry.ts;
+            aside.append(time, el('span', 'cp-pill', entry.kind));
+            row.append(aside, el('p', 'cp-journal-text', entry.text));
+            card.append(row);
+          }
+          card.append(notice);
           return card;
         }
 
@@ -1845,8 +1901,7 @@ return {
         await loadDashboard();
         ctx.interval(() => {
           if (ctx.root.ownerDocument?.visibilityState === 'hidden') return;
-          if (current === 'now') void loadDashboard();
-          if (current === 'bond') renderBond();
+          if (current === 'now' || current === 'bond') void loadDashboard();
         }, 20_000);
       },
     },
@@ -2161,6 +2216,7 @@ const BILI_CSS = `
 .cpb-results{display:flex;flex-direction:column;gap:6px;margin-top:9px;max-height:230px;overflow:auto}
 .cpb-result{display:flex;flex-direction:column;gap:1px;background:#faf7ef;border:1px solid #eee7da;border-radius:9px;padding:7px 9px;font-size:11px;cursor:pointer}.cpb-result:hover{border-color:#d8b9c4}
 .cpb-result b{font-weight:600;line-height:1.4}.cpb-result span{color:var(--muted);font-size:9.5px}
+.cpb-result time{font-variant-numeric:tabular-nums}
 .cpb-msg2{font-size:10.5px;color:var(--muted);margin-top:7px;white-space:pre-line}
 .cpb-detail2{margin-top:9px;border-top:1px solid var(--line);padding-top:9px;font-size:11px;line-height:1.65}.cpb-detail2 b{font-size:12.5px}.cpb-detail2 p{margin:4px 0;white-space:pre-wrap;color:#5d584d}.cpb-detail2 .cpb-actions{margin-top:7px}
 .cpb-grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(290px,.8fr);gap:12px;align-items:start}
@@ -2238,18 +2294,51 @@ return {
 
         const setBusy = (busy) => { searchBtn.disabled = busy; };
         const showHistory = async () => {
-          searchMsg.textContent = '读取观看记录…';
-          try {
-            const result = await ctx.invoke('history', [20]); const rows = result.history || [];
-            detail.replaceChildren(el('b', '', '观看记录'));
-            if (!rows.length) detail.append(el('p', '', '没有读取到观看记录。'));
+          results.replaceChildren();
+          searchMsg.textContent = '';
+          const status = el('div', 'cpb-sub', '读取观看记录…');
+          status.setAttribute('role', 'status');
+          const list = el('div');
+          detail.replaceChildren(status, list);
+          const rows = [];
+          const errors = [];
+          let pending = 2;
+
+          function render() {
+            if (!detail.contains(list)) return;
+            rows.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+            status.textContent = [
+              rows.length ? `最近 ${rows.length} 条` : pending ? '读取观看记录…' : '暂无观看记录',
+              ...errors,
+            ].join(' · ');
+            list.replaceChildren();
             for (const row of rows) {
-              const link = el('button', 'cpb-result', row.title || row.bvid);
-              link.type = 'button'; link.addEventListener('click', () => void showInfo(row.bvid));
-              detail.append(link);
+              const link = el('button', 'cpb-result');
+              link.type = 'button';
+              const meta = el('span');
+              const time = el('time', '', row.time || '时间未知');
+              if (row.time) time.dateTime = row.at;
+              meta.append(time);
+              meta.append(doc.createTextNode(' · ' + row.sourceLabel));
+              const author = row.owner || row.author;
+              if (author) meta.append(doc.createTextNode(' · ' + author));
+              link.append(el('b', '', row.title || row.bvid), meta);
+              link.addEventListener('click', () => void showInfo(row.bvid));
+              list.append(link);
             }
-            searchMsg.textContent = rows.length ? `最近 ${rows.length} 条` : '';
-          } catch (error) { searchMsg.textContent = `读取失败：${error instanceof Error ? error.message : String(error)}`; }
+          }
+
+          await Promise.all([['self', '鱼鱼自己看'], ['account', 'B 站账号历史']].map(async ([source, sourceLabel]) => {
+            try {
+              const result = await ctx.invoke('history', [30, source]);
+              for (const row of result.history || []) rows.push({ ...row, sourceLabel });
+            } catch {
+              errors.push(`${sourceLabel}暂时无法读取`);
+            } finally {
+              pending -= 1;
+              render();
+            }
+          }));
         };
         const showDanmaku = async (bvid) => {
           try {

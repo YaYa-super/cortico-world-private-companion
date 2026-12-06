@@ -14,7 +14,7 @@ const obj = (properties: Record<string, unknown>, required: string[]): Record<st
 export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'companion_idle_decide',
-    description: '收到闲时活动邀请时选一次。视频填新片或重看、确切 BV 和观看方式。手记或好友可见的 QQ 动态填正文。也可以什么都不做。',
+    description: '收到闲时活动邀请时选一次。视频填新片或重看、确切 BV 和观看方式。可先用 companion_journal 的 today 翻看当天日记，再写一笔手记。好友可见的 QQ 动态填正文。也可以什么都不做。',
     parameters: obj({
       opportunity: { type: 'string', description: '本次活动编号' },
       query: { type: 'string', description: 'find_old 按标题找旧片，find_new 按兴趣找新片，找到后再选' },
@@ -22,6 +22,7 @@ export const TOOL_SPECS: ToolSpec[] = [
       bvid: { type: 'string', description: '想看的那条视频' },
       mode: { type: 'string', enum: ['text', 'frames'] },
       allow_text_fallback: { type: 'boolean', description: '抽帧失败时是否愿意只看文字' },
+      continue_interest: { type: 'boolean', description: '选择新片或重看时，确实在接续本次邀请里的旧念头才设为 true。看完后收起该念头。' },
       reason: { type: 'string', description: '自己此刻为什么想这样做' },
       text: { type: 'string', description: '生活手记或空间说说的正文' },
     }, ['opportunity', 'action']),
@@ -98,14 +99,14 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'companion_journal',
     description:
-      '写或读你的日记。action=write 记一条（默认 kind=日记）；action=read 读最近几条。'
-      + '日记会在下次对话的陪伴上下文里出现一条，别写成汇报。',
+      '写或读你的日记。action=today 按时间读当天的记录；action=write 把一笔原文追加到当天（默认 kind=日记）；action=read 读最近几笔，可跨天。'
+      + '落笔前可以翻一眼今天写过什么。接得上的事可以追记。',
     parameters: obj(
       {
-        action: { type: 'string', enum: ['write', 'read'] },
-        text: { type: 'string', description: '正文' },
+        action: { type: 'string', enum: ['write', 'read', 'today'] },
+        text: { type: 'string', description: '正文，最多 400 字，换行会保留' },
         kind: { type: 'string', description: '日记 / 梦 / 事件，缺省 日记' },
-        limit: { type: 'number', minimum: 1, maximum: 20, description: 'read 时读几条，缺省 3' },
+        limit: { type: 'number', minimum: 1, maximum: 20, description: '最多读几笔，read 默认 3，today 默认 20' },
       },
       ['action'],
     ),
@@ -551,7 +552,7 @@ export const TOOL_SPECS: ToolSpec[] = [
 
   {
     name: 'bili_watch_review',
-    description: '处理一次自己看。决定何时跟主人聊，并独立选择点赞、投一枚币、评论及评论里是否 @ 主人。可全部跳过。',
+    description: '处理一次自己看。决定何时跟主人聊，并独立选择点赞、投一枚币、评论及评论里是否 @ 主人。确实想继续某件事，可以给自己留一句想法。',
     parameters: obj({
       watch_id: { type: 'string', description: '自己看观察里的观看编号' },
       decision: { type: 'string', enum: ['now', 'later', 'private'], description: '现在聊、延后聊、这次不跟主人聊' },
@@ -561,6 +562,7 @@ export const TOOL_SPECS: ToolSpec[] = [
       mention_owner: { type: 'boolean', description: '仅本次要发评论时决定是否 @ 主人，默认否' },
       delay_minutes: { type: 'integer', minimum: 15, maximum: 360, description: 'later 才用，默认 60 分钟' },
       thought: { type: 'string', description: '想分享时留下的具体感受，之后重新决定怎么说' },
+      next_interest: { type: 'string', description: '可选。只记自己真想继续的具体事，如找同系列下一集；与分享无关，最长 160 字。' },
     }, ['watch_id', 'decision']),
     tags: ['write'],
     usage: '收到自己看观察时调用一次，逐项决定点赞、投币和评论。分享仍受免打扰和频率规则约束。',

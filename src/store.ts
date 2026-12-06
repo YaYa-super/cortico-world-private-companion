@@ -4,6 +4,7 @@
  */
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { formatLocal, localDate } from './time.ts';
 
 export function ensureDir(dir: string): void {
   mkdirSync(dir, { recursive: true });
@@ -91,4 +92,33 @@ export function readJournal(dir: string, limit = 5): JournalEntry[] {
   } catch {
     return [];
   }
+}
+
+/** 读取某一天的完整日记。只在读取时归页，旧 JSONL 记录无须迁移。 */
+export function readJournalDay(dir: string, tz: string, date?: string) {
+  const days = new Map<string, JournalEntry[]>();
+  let dateFormatter: Intl.DateTimeFormat | undefined;
+  try {
+    dateFormatter = new Intl.DateTimeFormat('sv-SE', { timeZone: tz, dateStyle: 'short' });
+  } catch { /* 无效时区沿用 localDate 的回退规则。 */ }
+
+  for (const entry of readJournal(dir, Infinity)) {
+    const at = Date.parse(entry.ts);
+    if (!Number.isFinite(at)) continue;
+    const day = dateFormatter?.format(at) ?? localDate(entry.ts, tz);
+    const entries = days.get(day) ?? [];
+    entries.push(entry);
+    days.set(day, entries);
+  }
+  const dates = Array.from(days.keys()).sort();
+  const selected = date || dates.at(-1) || '';
+  const entries = (days.get(selected) ?? [])
+    .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
+    .map(entry => ({ ...entry, time: formatLocal(entry.ts, tz).slice(11) }));
+  return {
+    date: selected,
+    entries,
+    older: dates.findLast(day => day < selected) ?? null,
+    newer: dates.find(day => day > selected) ?? null,
+  };
 }

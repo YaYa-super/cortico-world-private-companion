@@ -104,8 +104,12 @@ export class BiliWatchLedger {
     return entry;
   }
 
-  list(limit = 20): BiliWatchEntry[] {
-    return this.entries.slice(-Math.max(1, Math.min(200, limit))).reverse();
+  list(limit = 20, via?: BiliWatchEntry['via']): BiliWatchEntry[] {
+    const count = Math.max(1, Math.min(200, limit));
+    if (!via) return this.entries.slice(-count).reverse();
+    return this.entries.filter(entry => entry.via === via)
+      .sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0))
+      .slice(0, count);
   }
 
   searchTitle(query: string, limit = 16): BiliWatchEntry[] {

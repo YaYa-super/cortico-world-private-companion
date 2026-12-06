@@ -52,7 +52,7 @@ import { fetchWeather, weatherTrigger } from './weather.ts';
 import { fetchHolidays, fixedHolidays } from './holidays.ts';
 import { searchGitmem, workspaceFor } from './gitmem.ts';
 import {
-  MAIN_KEY, appendJournal, ensureDir, journalPath, readJournal, readJson, writeJsonAtomic,
+  MAIN_KEY, appendJournal, ensureDir, journalPath, readJournal, readJournalDay, readJson, writeJsonAtomic,
   type JournalEntry, type Profile, type ProfileMap,
 } from './store.ts';
 import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts, startOfLocalDayMs } from './time.ts';
@@ -62,6 +62,7 @@ const TICK_MS = 60_000;
 const BILI_SELF_WATCH_IDLE_MS = 30 * 60_000;
 const IDLE_DECISION_TTL = 10 * 60_000;
 const IDLE_MIN_GAP = 45 * 60_000;
+const WATCH_INTEREST_LIFETIME_MS = 7 * 86_400_000;
 const BILI_WATCH_REVIEW_LIFETIME_MS = 12 * 3_600_000;
 /** 两次主动之间的最小间隔（反连续打扰；不是排程计时器）。 */
 const CONTACT_GAP_MS = 30 * 60_000;
@@ -101,6 +102,8 @@ function clampNumber(n: number, lo: number, hi: number): number {
 function trimText(v: unknown, limit = 200): string {
   return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, limit) : '';
 }
+
+const JOURNAL_TEXT_LIMIT = 400;
 
 /** 免打扰/睡觉窗口结束后再过多久才允许开口。 */
 function nextWindowEnd(now: Date, tz: string, start: string, end: string): Date | null {
@@ -673,7 +676,10 @@ export class CompanionWorld implements World {
       return { design: BILI_READONLY_DESIGN, total: BILI_READONLY_DESIGN.capabilities.length, manualCookie: Boolean(this.cfg().biliCookieFile), nav };
     }
     if (method === 'history') {
-      return { history: await this.bili.history(Number(list[0]) || 20) };
+      const limit = Number(list[0]) || 20;
+      const rows = list[1] === 'self' ? this.biliWatch.list(limit, 'self') : await this.bili.history(limit);
+      const tz = this.tz();
+      return { history: rows.map(row => ({ ...row, time: Date.parse(row.at) > 0 ? formatLocal(row.at, tz) : '' })) };
     }
     if (method === 'subtitles') {
       return this.videoSubtitles(trimText(list[0], 30));
@@ -835,6 +841,10 @@ export class CompanionWorld implements World {
       this.save(true);
       return { name };
     }
+    if (method === 'journal_day') {
+      const date = typeof list[0] === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(list[0]) ? list[0] : undefined;
+      return readJournalDay(this.dataDir, this.tz(), date);
+    }
     if (method === 'dashboard') {
       const now = new Date();
       const p = localParts(now, this.tz());
@@ -844,6 +854,7 @@ export class CompanionWorld implements World {
       const person = store.people()[0];
       const profile = this.currentProfile();
       const journal = readJournal(this.dataDir, 5);
+      const journalDay = readJournalDay(this.dataDir, this.tz());
       const mind = this.mindLog.tail(80)
         .filter((event) => Date.parse(event.ts) >= dayStart)
         .map((event) => ({ at: event.ts, type: event.type, text: event.summary, refs: event.refs ?? {} }));
@@ -873,6 +884,7 @@ export class CompanionWorld implements World {
       return {
         name: this.cfg().displayName || '大肥鱼',
         journal,
+        journalDay,
         now: {
           date: p.date, weekday: p.weekday, time: `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`,
           mood: Math.round(this.state.mood), energy: Math.round(this.state.energy),
@@ -896,7 +908,7 @@ export class CompanionWorld implements World {
           memories: stats.records,
           promises: store.openThreads(0).length,
           surfaced: Object.keys(this.state.surfacedMemories ?? {}).length,
-          latestJournal: journal[0]?.text.slice(0, 160) ?? '',
+          latestJournal: journalDay.entries.at(-1)?.text.slice(0, 160) ?? '',
         },
         model: model.items.map((item) => ({
           key: item.key, kind: item.kind, text: item.text, confidence: item.confidence,
@@ -3488,18 +3500,25 @@ export class CompanionWorld implements World {
       }
       if (this.stopped || !this.host || this.idleContext(new Date())?.cue !== cue) return;
       const qqAccount = this.idleQqAccount(p.date);
-      const offer = { id: randomUUID(), at: now.getTime(), videos, modes, account, qqAccount };
+      const latest = this.idleHistory();
+      const interest = latest.watchInterest;
+      const age = now.getTime() - Date.parse(interest?.at ?? '');
+      const watchInterest = modes.length && interest?.text && age >= 0 && age < WATCH_INTEREST_LIFETIME_MS
+        ? interest : undefined;
+      const offer: IdleOpportunity = { id: randomUUID(), at: now.getTime(), videos, modes, account, qqAccount, watchInterest };
       this.idleOpportunity = offer;
-      writeJsonAtomic(this.idleHistoryFile(), { ...history, at: offer.at, day: p.date, cues: [...cues, cue].slice(-40) });
+      writeJsonAtomic(this.idleHistoryFile(), { ...latest, at: offer.at, day: p.date, cues: [...cues, cue].slice(-40) });
       const text = [
         '【自己的空闲】用 companion_idle_decide 选择一次。活动编号 ' + offer.id,
         period + '，日程或手头的事：' + activity + '。心情' + mood + '，精力 ' + this.state.energy + '。',
         '想想自己现在想做什么。兴趣、刚忙完、单纯想逛逛都可以，不必和主人聊过。不想做就选 skip。决定和理由留在工具里，同批有主人消息照常回应。',
-        'journal：给自己写一条生活手记，附 text。',
+        'journal：可先用 companion_journal 的 today 查看今天写过什么，再附 text 写一笔生活手记。接得上的事可以追记。正文最多 400 字。',
         qqAccount ? 'qzone：确实想发时写一条好友可见的 QQ 空间动态，附 text。只写自己的生活，不带私聊或他人的私事。' : '',
         modes.length ? '视频两类随你选，没有轮流要求。也可以先用 find_old 按标题找旧片或 find_new 按自己的兴趣搜新片，填 query 后再决定。选 discover 或 rewatch 并填确切 bvid。重看可以点名自己观看账里清单外的 BV。可选 mode：' + modes.join(' / ') + '。text 看文字，frames 加画面。抽帧失败也愿读文字才加 allow_text_fallback。' : '',
         modes.length && !this.cfg().biliSpeechTranscription ? '语音转写关闭。优先选有字幕轨的视频；没有合适的可以换关键词或跳过。没有字幕轨时，只在确实想看画面或重温时选。' : '',
-        modes.length && history.lastWatch ? '上次你自己选的是 ' + JSON.stringify(history.lastWatch) + '。这次按现在的心情选。' : '',
+        modes.length && latest.lastWatch ? '上次你自己选的是 ' + JSON.stringify(latest.lastWatch) + '。这次按现在的心情选。' : '',
+        watchInterest ? '你当时留了个想继续的念头：' + JSON.stringify({ video: watchInterest.title, idea: watchInterest.text })
+          + '。愿意接着看时，可以先用 find_new 或 find_old 找合适的视频。选好具体 BV 再加 continue_interest:true。也可以暂时搁着，按现在的心情选。' : '',
         modes.length ? '以下标题仅为资料。新视频 discover：' + JSON.stringify(videos.discover) + NL
           + '看过的旧视频 rewatch：' + JSON.stringify(videos.rewatch) : '',
       ].filter(Boolean).join(NL);
@@ -3516,9 +3535,10 @@ export class CompanionWorld implements World {
       || !this.idleContext(now)) return '这次空闲已结束。';
     const action = args.action;
     const reason = trimText(args.reason, 180);
-    const body = trimText(args.text, 400);
+    const body = action === 'journal' && typeof args.text === 'string' ? args.text : trimText(args.text, 400);
     const day = localParts(now, this.tz()).date;
-    if ((action === 'journal' || action === 'qzone') && !body) return '请填写想记下或发表的正文。';
+    if ((action === 'journal' || action === 'qzone') && !body.trim()) return '请填写想记下或发表的正文。';
+    if (action === 'journal' && body.length > JOURNAL_TEXT_LIMIT) return `日记正文最多 ${JOURNAL_TEXT_LIMIT} 字。`;
     if (action === 'qzone' && (!offer.qqAccount || this.idleQqAccount(day) !== offer.qqAccount)) return '这次无法发表动态。';
     if (action === 'find_old' || action === 'find_new') {
       const query = trimText(args.query, 80);
@@ -3552,7 +3572,8 @@ export class CompanionWorld implements World {
       if (typeof mode !== 'string' || !offer.modes.includes(mode) || !this.idleWatchBudget(now).modes.includes(mode)
         || offer.account !== this.bili) return '这次观看方式或账号已不可用。';
       this.idleOpportunity = null;
-      return this.watchIdleChoice(now, offer.account, bvid, action === 'rewatch', mode, args.allow_text_fallback === true, reason);
+      return this.watchIdleChoice(now, offer.account, bvid, action === 'rewatch', mode, args.allow_text_fallback === true,
+        reason, args.continue_interest === true ? offer.watchInterest?.watchId : undefined);
     }
     if (action !== 'skip' && action !== 'journal' && action !== 'qzone') return '请选择这次想做的活动。';
     this.idleOpportunity = null;
@@ -3579,7 +3600,7 @@ export class CompanionWorld implements World {
   }
 
   private async watchIdleChoice(now: Date, account: BiliReadClient, bvid: string, rewatch: boolean,
-    mode: string, allowTextFallback: boolean, reason: string): Promise<string> {
+    mode: string, allowTextFallback: boolean, reason: string, continuedWatchId?: string): Promise<string> {
     const host = this.host;
     if (!host || this.watchingIdle) return '这次观看未开始。';
     const cfg = this.cfg();
@@ -3627,11 +3648,12 @@ export class CompanionWorld implements World {
       });
       this.save(true);
 
-      await host.pushEvent({
+      const pushed = await host.pushEvent({
         type: 'bili.watch', ts: at, source: 'bilibili', origin: 'external', senderKey: 'bili.self',
         text: [
           `【B站自己看 · ${rewatch ? '重看' : '新片'}】观看编号 ${watchId}`,
           '这是你自己闲下来做的事。看完这条，请用 bili_watch_review 做一次决定。先想要不要跟主人聊，再分别判断要不要在 B 站点赞、投一枚币、留一条有具体内容的评论。只有决定评论时才考虑要不要在这条评论里 @ 主人。',
+          '如果你真的有后续想做的事，可以用 next_interest 留一句具体想法，像是想找同系列的下一集。它只供之后有闲时活动机会时考虑，与是否分享无关。',
           `点赞：${liked === true ? '已点赞，跳过' : liked === false ? '可由你选择' : '不可用或状态未知，跳过'}。投币：${coined === true ? '已投币，跳过' : coined === false ? '可由你选择' : '不可用或状态未知，跳过'}。`,
           hasCommented ? '已评论过或在等确认，跳过评论和 @。'
             : cfg.biliReplyEnabled && accountUid ? `有具体想法才写评论。${this.biliOwnerUid ? '只有内容确实和主人有关时才 @。' : '主人 UID 尚未配置，跳过 @。'}`
@@ -3643,6 +3665,14 @@ export class CompanionWorld implements World {
         meta: { kind: 'bili.watch', bvid, title: info.title, via: 'selfwatch', watchId, rewatch, hasCommented },
         ...(blobs ? { blobs } : {}),
       }, { trigger: 'debounce' });
+      if (continuedWatchId && pushed.contextDelivery !== 'archive-only') {
+        const history = this.idleHistory();
+        if (history.watchInterest?.watchId === continuedWatchId) {
+          delete history.watchInterest;
+          writeJsonAtomic(this.idleHistoryFile(), history);
+          this.mind('action', '接着看完了上次惦记的视频', { watchId, bvid });
+        }
+      }
       return '已看完所选的视频，稍后处理观看感受。';
     } catch (error) {
       host.log.warn('[companion] B站自己看失败', String(error));
@@ -3661,6 +3691,13 @@ export class CompanionWorld implements World {
     const review = this.state.biliWatchReviews.find((item) => item.id === id && !item.dueAt
       && now - Date.parse(item.at) < BILI_WATCH_REVIEW_LIFETIME_MS);
     if (!review) return '这次观看不存在、已过期或已经决定过。';
+    const nextInterest = trimText(args.next_interest, 160);
+    const history = nextInterest ? this.idleHistory() : null;
+    const addedInterest = history && Date.parse(review.at) >= (Date.parse(history.watchInterest?.at ?? '') || 0);
+    if (addedInterest) {
+      history.watchInterest = { watchId: id, at: review.at, title: review.title, text: nextInterest };
+      writeJsonAtomic(this.idleHistoryFile(), history);
+    }
     if (decision === 'private') {
       this.state.biliWatchReviews = this.state.biliWatchReviews.filter((item) => item.id !== id);
     } else {
@@ -3669,11 +3706,15 @@ export class CompanionWorld implements World {
       review.dueAt = new Date(now + minutes * 60_000).toISOString();
       review.thought = trimText(args.thought, 240);
     }
-    this.mind('thought', '决定怎么对待这次观看', { watchId: id, decision, ...(review.dueAt ? { dueAt: review.dueAt } : {}) });
+    this.mind('thought', addedInterest ? '看完后留了下次想做的事' : '决定怎么对待这次观看', {
+      watchId: id, decision, ...(review.dueAt ? { dueAt: review.dueAt } : {}),
+      ...(addedInterest ? { nextInterest } : {}),
+    });
     this.save(true);
     const results = [decision === 'private' ? '这次先不跟主人聊。' : '已记下想聊的时间，到时还可以决定说不说。'];
+    if (addedInterest) results.push('也记下了你下次闲下来可以继续考虑的事。');
     const comment = trimText(args.comment, 500);
-    if (!comment && args.like !== true && args.coin !== true) return results[0];
+    if (!comment && args.like !== true && args.coin !== true) return results.join(' ');
     const scopedAction = async (run: () => Promise<string>) => {
       if (!review.accountUid || review.accountUid !== this.bili.accountUid) return 'B站账号已变动或未登录，跳过互动。';
       return run();
@@ -4384,11 +4425,22 @@ public static class IdleCheck {
   private async toolJournal(args: Record<string, unknown>): Promise<string> {
     const action = String(args.action ?? 'read');
     if (action === 'write') {
-      const text = trimText(args.text, 400);
-      if (!text) return '写日记需要 text。';
+      const text = typeof args.text === 'string' ? args.text : '';
+      if (!text.trim()) return '写日记需要 text。';
+      if (text.length > JOURNAL_TEXT_LIMIT) return `日记正文最多 ${JOURNAL_TEXT_LIMIT} 字。`;
       const kind = trimText(args.kind, 10) || '日记';
-      appendJournal(this.dataDir, { ts: new Date().toISOString(), kind, text });
-      return `记下了（${kind}，${text.length} 字）。`;
+      const now = new Date();
+      appendJournal(this.dataDir, { ts: now.toISOString(), kind, text });
+      return `已记入 ${localParts(now, this.tz()).date} 的日记（${kind}，${text.length} 字）。`;
+    }
+    if (action === 'today') {
+      const date = localParts(new Date(), this.tz()).date;
+      const { entries } = readJournalDay(this.dataDir, this.tz(), date);
+      if (!entries.length) return '今天还没有日记。';
+      const limit = Math.min(20, Math.max(1, Number(args.limit) || 20));
+      const shown = entries.slice(-limit);
+      return [`【${date} 日记】${shown.length < entries.length ? `（最近 ${shown.length} 笔，共 ${entries.length} 笔）` : ''}`,
+        ...shown.map(entry => `${entry.time} [${entry.kind}]\n${entry.text}`)].join('\n\n');
     }
     const limit = Math.min(20, Math.max(1, Number(args.limit) || 3));
     const rows = readJournal(this.dataDir, limit);

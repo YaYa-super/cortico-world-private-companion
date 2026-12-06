@@ -23,6 +23,7 @@ const BILI_CSS = `
 .cpb-results{display:flex;flex-direction:column;gap:6px;margin-top:9px;max-height:230px;overflow:auto}
 .cpb-result{display:flex;flex-direction:column;gap:1px;background:#faf7ef;border:1px solid #eee7da;border-radius:9px;padding:7px 9px;font-size:11px;cursor:pointer}.cpb-result:hover{border-color:#d8b9c4}
 .cpb-result b{font-weight:600;line-height:1.4}.cpb-result span{color:var(--muted);font-size:9.5px}
+.cpb-result time{font-variant-numeric:tabular-nums}
 .cpb-msg2{font-size:10.5px;color:var(--muted);margin-top:7px;white-space:pre-line}
 .cpb-detail2{margin-top:9px;border-top:1px solid var(--line);padding-top:9px;font-size:11px;line-height:1.65}.cpb-detail2 b{font-size:12.5px}.cpb-detail2 p{margin:4px 0;white-space:pre-wrap;color:#5d584d}.cpb-detail2 .cpb-actions{margin-top:7px}
 .cpb-grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(290px,.8fr);gap:12px;align-items:start}
@@ -100,18 +101,51 @@ export default {
 
         const setBusy = (busy) => { searchBtn.disabled = busy; };
         const showHistory = async () => {
-          searchMsg.textContent = '读取观看记录…';
-          try {
-            const result = await ctx.invoke('history', [20]); const rows = result.history || [];
-            detail.replaceChildren(el('b', '', '观看记录'));
-            if (!rows.length) detail.append(el('p', '', '没有读取到观看记录。'));
+          results.replaceChildren();
+          searchMsg.textContent = '';
+          const status = el('div', 'cpb-sub', '读取观看记录…');
+          status.setAttribute('role', 'status');
+          const list = el('div');
+          detail.replaceChildren(status, list);
+          const rows = [];
+          const errors = [];
+          let pending = 2;
+
+          function render() {
+            if (!detail.contains(list)) return;
+            rows.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+            status.textContent = [
+              rows.length ? `最近 ${rows.length} 条` : pending ? '读取观看记录…' : '暂无观看记录',
+              ...errors,
+            ].join(' · ');
+            list.replaceChildren();
             for (const row of rows) {
-              const link = el('button', 'cpb-result', row.title || row.bvid);
-              link.type = 'button'; link.addEventListener('click', () => void showInfo(row.bvid));
-              detail.append(link);
+              const link = el('button', 'cpb-result');
+              link.type = 'button';
+              const meta = el('span');
+              const time = el('time', '', row.time || '时间未知');
+              if (row.time) time.dateTime = row.at;
+              meta.append(time);
+              meta.append(doc.createTextNode(' · ' + row.sourceLabel));
+              const author = row.owner || row.author;
+              if (author) meta.append(doc.createTextNode(' · ' + author));
+              link.append(el('b', '', row.title || row.bvid), meta);
+              link.addEventListener('click', () => void showInfo(row.bvid));
+              list.append(link);
             }
-            searchMsg.textContent = rows.length ? `最近 ${rows.length} 条` : '';
-          } catch (error) { searchMsg.textContent = `读取失败：${error instanceof Error ? error.message : String(error)}`; }
+          }
+
+          await Promise.all([['self', '鱼鱼自己看'], ['account', 'B 站账号历史']].map(async ([source, sourceLabel]) => {
+            try {
+              const result = await ctx.invoke('history', [30, source]);
+              for (const row of result.history || []) rows.push({ ...row, sourceLabel });
+            } catch {
+              errors.push(`${sourceLabel}暂时无法读取`);
+            } finally {
+              pending -= 1;
+              render();
+            }
+          }));
         };
         const showDanmaku = async (bvid) => {
           try {

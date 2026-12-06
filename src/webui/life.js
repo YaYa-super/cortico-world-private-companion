@@ -95,6 +95,15 @@ const CSS = `
 .cp-ev .tag{font-size:8px;background:#fffdf8;border:1px solid var(--line);border-radius:4px;padding:0 3px;margin-right:3px;color:var(--muted)}
 .cp-empty{color:var(--muted);font-size:11px;padding:14px 4px;text-align:center}
 .cp-err{color:#a4442f;font-size:11px;padding:8px 0}
+.cp-journal{margin-top:13px}
+.cp-journal-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-bottom:8px}
+.cp-journal-date{font-size:15px;font-weight:700;margin:0}
+.cp-journal-nav{display:flex;align-items:center;gap:6px}
+.cp-journal-nav button:disabled{opacity:.45;cursor:default}
+.cp-journal .cp-err:empty{display:none}
+.cp-journal-entry{display:grid;grid-template-columns:76px minmax(0,1fr);gap:12px;padding:10px 2px;border-top:1px solid var(--line)}
+.cp-journal-entry time{display:block;color:var(--muted);font-variant-numeric:tabular-nums;font-size:11px;margin-bottom:3px}
+.cp-journal-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 /* memory */
 .cp-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
 .cp-input{background:#faf5ea;border:1px solid #eee5d4;border-radius:8px;padding:5px 9px;font-size:11px;color:var(--ink);min-width:180px}
@@ -342,6 +351,8 @@ export default {
         }
 
         let dash = null;
+        let journalArchive = null;
+        let journalLoading = false;
         let graph = null;
         let selectedId = null;
         let hoverId = null;
@@ -702,16 +713,61 @@ export default {
         }
 
         function renderJournal(d) {
-          const card = section('最近日记');
-          const list = el('div');
-          for (const entry of [...(d.journal || [])].reverse()) {
-            const line = el('div', 'cp-ev');
-            line.style.marginBottom = '6px';
-            line.textContent = new Date(entry.ts).toLocaleDateString('zh-CN') + ' · ' + entry.kind + ' · ' + entry.text;
-            list.append(line);
+          const card = section('日记');
+          card.classList.add('cp-journal');
+          const latest = d.journalDay;
+          const page = latest?.date && (journalArchive || latest);
+          if (!page) {
+            card.append(el('div', 'cp-empty', '还没有日记。'));
+            return card;
           }
-          if (!list.childNodes.length) list.append(el('div', 'cp-empty', '还没有日记。'));
-          card.append(list);
+          const heading = el('div', 'cp-journal-head');
+          const date = el('h3', 'cp-journal-date', page.date === d.now?.date ? `今天 · ${page.date}` : page.date);
+          const nav = el('nav', 'cp-journal-nav');
+          nav.setAttribute('aria-label', '日记翻页');
+          const notice = el('div', 'cp-err');
+          notice.setAttribute('role', 'status');
+          const older = el('button', 'cp-chip', '前一页');
+          const newer = el('button', 'cp-chip', '后一页');
+          older.type = newer.type = 'button';
+          const syncButtons = () => {
+            older.disabled = journalLoading || !page.older;
+            newer.disabled = journalLoading || !(page.newer || page.date < (dash?.journalDay?.date ?? page.date));
+          };
+          async function openDay(target) {
+            if (!target || journalLoading) return;
+            journalLoading = true;
+            syncButtons();
+            notice.textContent = '';
+            try {
+              const result = await ctx.invoke('journal_day', [target]);
+              journalArchive = result.date === dash?.journalDay?.date ? null : result;
+            } catch {
+              notice.textContent = '日记读取失败，请再试一次。';
+              return;
+            } finally {
+              journalLoading = false;
+              syncButtons();
+            }
+            if (current === 'bond') renderBond();
+            if (current === 'now') renderNow();
+          }
+          older.addEventListener('click', () => void openDay(page.older));
+          newer.addEventListener('click', () => void openDay(page.newer || dash?.journalDay?.date));
+          syncButtons();
+          nav.append(older, newer);
+          heading.append(date, nav);
+          card.append(heading);
+          for (const entry of page.entries) {
+            const row = el('article', 'cp-journal-entry');
+            const aside = el('div');
+            const time = el('time', '', entry.time);
+            time.dateTime = entry.ts;
+            aside.append(time, el('span', 'cp-pill', entry.kind));
+            row.append(aside, el('p', 'cp-journal-text', entry.text));
+            card.append(row);
+          }
+          card.append(notice);
           return card;
         }
 
@@ -1594,8 +1650,7 @@ export default {
         await loadDashboard();
         ctx.interval(() => {
           if (ctx.root.ownerDocument?.visibilityState === 'hidden') return;
-          if (current === 'now') void loadDashboard();
-          if (current === 'bond') renderBond();
+          if (current === 'now' || current === 'bond') void loadDashboard();
         }, 20_000);
       },
     },
