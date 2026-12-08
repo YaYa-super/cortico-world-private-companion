@@ -114,7 +114,7 @@ function nextWindowEnd(now: Date, tz: string, start: string, end: string): Date 
   return new Date(now.getTime() + (delta === 0 ? 1440 : delta) * 60_000 + 10 * 60_000);
 }
 
-type BiliObservation = { info: BiliInfo; summary: string; note: string; hasOwnComment: boolean };
+type BiliObservation = { info: BiliInfo; summary: string; note: string; hasOwnComment: boolean; contentIssue: string };
 type BiliReaction = 'like' | 'coin';
 type BiliInteraction = BiliReaction | 'comment';
 type BiliInteractionStatus = true | 'pending';
@@ -3619,6 +3619,7 @@ export class CompanionWorld implements World {
       }
       if (this.stopped || account !== this.bili || !this.idleContext(new Date())
         || (!blobs && mode === 'frames' && !(allowTextFallback && modes.includes('text')))) return '这次未完成观看。';
+      if (!blobs && observation.contentIssue) return `无法确认视频内容：${observation.contentIssue}。`;
       const accountUid = account.accountUid;
       const recorded = this.biliInteractions(accountUid, bvid);
       const canInteract = cfg.biliInteractEnabled && Boolean(accountUid);
@@ -3766,30 +3767,43 @@ export class CompanionWorld implements World {
   private async videoSubtitles(bvid: string, knownInfo?: BiliInfo) {
     if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) return { subtitles: [], source: '', error: '无效的视频编号' };
     const account = this.bili;
-    const cc = await account.subtitles(bvid).catch(() => []);
-    if (cc.length) return { subtitles: cc, source: 'cc', error: '' };
-    let speechMessage = '';
+    const info = knownInfo ?? await account.info(bvid).catch(() => undefined);
+    if (!info || info.bvid !== bvid || !Number.isSafeInteger(info.cid) || info.cid <= 0) {
+      return { subtitles: [], source: '', error: '无法核对视频分 P' };
+    }
+    const partDuration = info.pages.find(page => page.cid === info.cid)?.duration ?? 0;
+    const duration = partDuration > 0 ? partDuration : info.duration;
+    const cc = await account.subtitles(bvid, info).catch(() => []);
+    const issues: string[] = [];
+    if (cc.length) {
+      // B站的总时长可能包含其他分 P。留 2 秒给页面时长取整和字幕尾部。
+      const valid = Number.isFinite(duration) && duration > 0 && cc.every(line =>
+        Number.isFinite(line.from) && Number.isFinite(line.to) && line.from >= 0 &&
+        line.from < duration && line.to >= line.from && line.to <= duration + 2);
+      if (valid) return { subtitles: cc, source: 'cc', error: '' };
+      issues.push('B 站字幕时间轴与当前分 P 不符，已跳过该字幕轨');
+    }
     if (this.cfg().biliSpeechTranscription) {
       try {
-        knownInfo ??= await account.info(bvid);
-        if (!Number.isSafeInteger(knownInfo.cid)) throw new Error('无法读取视频分P');
-        const lines = await this.speechSubtitles(account, bvid, knownInfo);
+        const lines = await this.speechSubtitles(account, bvid, info);
         if (lines.length) return { subtitles: lines, source: 'asr', error: '' };
-        speechMessage = '未检测到清晰人声。';
-      } catch (e) { speechMessage = '本地语音转写未完成：' + (e instanceof Error ? e.message : String(e)); }
+        issues.push('未检测到清晰人声');
+      } catch (e) { issues.push('本地语音转写未完成：' + (e instanceof Error ? e.message : String(e))); }
     }
-    if (!this.cfg().biliBurnedSubtitleOcr || this.stopped) return { subtitles: [], source: speechMessage ? 'asr' : 'cc', error: speechMessage };
+    if (!this.cfg().biliBurnedSubtitleOcr || this.stopped) {
+      return { subtitles: [], source: this.cfg().biliSpeechTranscription ? 'asr' : 'cc', error: issues.join('；') };
+    }
     try {
       const base = String(this.cfg().mediaCaptionBaseUrl || '').trim().replace(/\/+$/, '');
       if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname)) throw new Error('画面字幕识别需要本机视觉接口');
-      const info = knownInfo ?? await account.info(bvid);
-      if (!info || !Number.isSafeInteger(info.cid)) throw new Error('无法读取视频分P');
       const profile = this.visionProfile();
       const model = this.cfg().mediaCaptionModel || profile?.model || '';
       const key = bvid + '-' + info.cid;
       const file = join(this.dataDir, 'bili', 'subtitle-ocr', key + '.json');
       const saved = readJson<{ model: string; lines: Subtitle[] } | null>(file, null);
-      if (saved?.model === model && Array.isArray(saved.lines)) return { subtitles: saved.lines, source: 'ocr', error: '' };
+      if (saved?.model === model && Array.isArray(saved.lines)) {
+        return { subtitles: saved.lines, source: 'ocr', error: saved.lines.length ? '' : issues.join('；') };
+      }
       let job = this.ocrJobs.get(key);
       if (!job) {
         const signal = this.visionAbort.signal;
@@ -3798,7 +3812,7 @@ export class CompanionWorld implements World {
           signal.throwIfAborted();
           const video = await account.downloadVideo(bvid, 192 * 1024 * 1024);
           signal.throwIfAborted();
-          const lines = await readBurnedSubtitles(video, info.duration, signal, frames =>
+          const lines = await readBurnedSubtitles(video, duration, signal, frames =>
             this.withMediaSlot(() => runtime.use(profile, base, model, async () => {
               let id = model;
               if (!id) {
@@ -3833,11 +3847,11 @@ export class CompanionWorld implements World {
         this.ocrJobs.set(key, job);
       }
       const lines = await job;
-      return { subtitles: lines, source: 'ocr', error: lines.length ? '' : speechMessage };
+      return { subtitles: lines, source: 'ocr', error: lines.length ? '' : issues.join('；') };
     } catch (e) {
       const error = '画面字幕识别未完成：' + (e instanceof Error ? e.message : String(e));
       this.host?.log?.warn?.('[companion] ' + error);
-      return { subtitles: [], source: 'ocr', error };
+      return { subtitles: [], source: 'ocr', error: [...issues, error].join('；') };
     }
   }
 
@@ -3848,10 +3862,11 @@ export class CompanionWorld implements World {
       ? subtitles.map((line) => line.text).join(' ').slice(0, 8000)
       : subtitles.slice(0, 80).map((line) => line.text).join(' ').slice(0, 1200);
     const hot = comments.slice(0, 3).map((comment) => `${comment.user}：${comment.message}`).join(' / ');
-    const summary = `看了 ${info.title}（UP：${info.owner}）。${excerpt ? `${source === 'asr' ? '本地语音转写摘录' : source === 'ocr' ? '画面字幕识别摘录' : '字幕摘录'}：${excerpt}` : error === '未检测到清晰人声。' ? error : ''}${hot ? `热评：${hot}` : ''}${note ? ` 她的感受：${note}` : ''}`;
+    const contentIssue = excerpt ? '' : error || '未读到可靠的字幕';
+    const summary = `视频《${info.title}》（UP：${info.owner}）。${excerpt ? `${source === 'asr' ? '本地语音转写摘录' : source === 'ocr' ? '画面字幕识别摘录' : '字幕摘录'}：${excerpt}` : `正片文字内容未确认（${contentIssue}）。`}${hot ? ` 热评（仅供参考）：${hot}` : ''}${note ? ` 她的感受：${note}` : ''}`;
     const uid = this.bili.accountUid;
     const hasOwnComment = Boolean(uid && comments.some((item) => item.mid === uid));
-    return { info, summary, note, hasOwnComment };
+    return { info, summary, note, hasOwnComment, contentIssue };
   }
 
   private recordBiliObservation(observation: BiliObservation, at: string, via: 'self' | 'tool'): void {
@@ -3872,6 +3887,7 @@ export class CompanionWorld implements World {
       return `这条看过了：${previous.at.slice(0, 10)} 看过 ${previous.bvid}《${previous.title}》；要看就带 force:true。`;
     }
     const observation = await this.readBiliObservation(info, trimText(args.note, 300));
+    if (observation.contentIssue) return `无法确认视频内容：${observation.contentIssue}。`;
     const at = new Date().toISOString();
     this.recordBiliObservation(observation, at, 'tool');
     if (args.silent !== true) void this.host?.pushEvent({

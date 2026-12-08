@@ -100,6 +100,16 @@ test('刚聊天或正在忙时不会自动挑片', async (t) => {
   assert.equal(w.biliWatch.count(), 1);
 });
 
+test('闲时文字观看遇到串片字幕且无法回退时，不记观看也不触发观后决定', async (t) => {
+  const { w, invite, decide, events } = fixture(t, { biliSpeechTranscription: false, biliBurnedSubtitleOcr: false });
+  t.mock.method(w.bili, 'subtitles', async () => [{ from: 0, to: 540, text: '别的片的字幕' }]);
+  const offer = (await invite(NOW))!;
+  const result = await decide(offer, { action: 'discover', bvid: NEW.bvid, mode: 'text' });
+  assert.match(result, /无法确认视频内容/);
+  assert.equal(w.biliWatch.count(), 1);
+  assert.deepEqual(events, []);
+});
+
 test('闲下来能在主动联系关闭时仍独立发现新片', async (t) => {
   const { w, events, watch } = fixture(t);
   await watch(NOW);

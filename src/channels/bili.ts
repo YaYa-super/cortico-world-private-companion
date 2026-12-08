@@ -833,11 +833,11 @@ export class BiliReadClient {
     return list;
   }
 
-  private async subtitleUrl(bvid: string): Promise<string> {
-    const key = 'subtitle-url:' + bvid;
+  private async subtitleUrl(bvid: string, details?: BiliInfo): Promise<string> {
+    details ??= await this.info(bvid);
+    const key = 'subtitle-url:' + bvid + ':' + details.cid;
     const cached = this.cache.get(key);
     if (cached && Date.now() - cached.at < 5 * 60_000) return String(cached.value);
-    const details = await this.info(bvid);
     const payload = await this.json(`https://api.bilibili.com/x/player/v2?aid=${details.aid}&cid=${details.cid}`);
     const data = payload.data as { subtitle?: { subtitles?: Array<{ subtitle_url?: string }> } } | undefined;
     const url = data?.subtitle?.subtitles?.find(row => row.subtitle_url)?.subtitle_url || '';
@@ -849,15 +849,15 @@ export class BiliReadClient {
     return Boolean(await this.subtitleUrl(bvid));
   }
 
-  async subtitles(bvid: string): Promise<Array<{ from: number; to: number; text: string }>> {
-    const url = await this.subtitleUrl(bvid);
+  async subtitles(bvid: string, details?: BiliInfo): Promise<Array<{ from: number; to: number; text: string }>> {
+    const url = await this.subtitleUrl(bvid, details);
     if (!url) return [];
     const response = await this.get(url.startsWith('//') ? `https:${url}` : url);
     const body = await response.json() as Record<string, unknown>;
     const lines = Array.isArray(body.body) ? body.body : [];
     return lines.map((line) => {
       const row = line as Record<string, unknown>;
-      return { from: Number(row.from || 0), to: Number(row.to || 0), text: String(row.content || '').trim() };
+      return { from: Number(row.from ?? NaN), to: Number(row.to ?? NaN), text: String(row.content || '').trim() };
     }).filter((line) => line.text);
   }
 }
