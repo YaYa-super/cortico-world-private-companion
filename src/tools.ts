@@ -287,12 +287,13 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'qq_send',
-    description: '通过原生 QQ 通道发一条文本消息。target_type=private 用 QQ 号，group 用群号。',
+    description: '通过 QQ 通道发文字，或设 voice=true 用已配置的 GPT-SoVITS 发送语音。target_type=private 用 QQ 号，group 用群号。',
     parameters: obj(
       {
         target_type: { type: 'string', enum: ['private', 'group'], description: '私聊或群聊' },
         target_id: { type: 'string', description: 'QQ 号或群号' },
         text: { type: 'string', description: '要发的内容' },
+        voice: { type: 'boolean', description: '明确要发 QQ 语音时设为 true，正文最多 200 字。省略时发文字。' },
       },
       ['target_type', 'target_id', 'text'],
     ),
@@ -752,7 +753,7 @@ export const TOOL_SUMMARIES: Record<string, string> = {
   companion_consolidate: '夜间整理：取材料或提交 0-6 条结构化记忆。',
   qq_status: '查看原生 QQ 通道状态。',
   qq_recent: '读取最近 QQ 消息。',
-  qq_send: '通过原生 QQ 通道发文本。',
+  qq_send: '通过 QQ 通道发文字或语音。',
   bili_search: '搜索 B 站视频（只读）。',
   bili_info: '读取 B 站视频信息（只读）。',
   bili_comments: '读取 B 站热评（只读）。',

@@ -110,17 +110,18 @@ export class BiliReadClient {
   private cookie = '';
   private cookieAt = 0;
 
-  constructor(opts: { cookieFile?: string } = {}) {
+  constructor(opts: { cookieFile?: string; cookieSecret?: string } = {}) {
     this.cookieFile = opts.cookieFile || '';
-    this.loadCookieFile();
+    this.loadCookies(opts.cookieSecret);
   }
 
   get accountUid(): string { return this.selfUid; }
 
-  private loadCookieFile(): void {
-    if (!this.cookieFile || !existsSync(this.cookieFile)) return;
+  private loadCookies(secret?: string): void {
+    if (!secret && (!this.cookieFile || !existsSync(this.cookieFile))) return;
     try {
-      const parsed = JSON.parse(readFileSync(this.cookieFile, 'utf8')) as unknown;
+      const raw = secret ? Buffer.from(secret, 'base64url').toString('utf8') : readFileSync(this.cookieFile, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
       if (!Array.isArray(parsed)) return;
       const pairs = parsed
         .filter((item) => item && typeof item === 'object' && String((item as Record<string, unknown>).domain || '').includes('bilibili'))

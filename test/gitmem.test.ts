@@ -11,6 +11,7 @@ test('GitMem 读穿能查到 notes，跳过 companion 投影与人格文件', ()
   mkdirSync(join(root, 'notes'), { recursive: true });
   mkdirSync(join(root, 'companion'), { recursive: true });
   writeFileSync(join(root, 'notes', 'a.md'), '今天看了视频插件\n还有别的事\n', 'utf8');
+  writeFileSync(join(root, 'notes', 'b.md'), '超时先回一句「她还在想」。\n她还在想，后来提到了阵地转移。\n', 'utf8');
   writeFileSync(join(root, 'companion', 'THREADS.md'), '视频插件 companion generated\n', 'utf8');
   writeFileSync(join(root, 'CONSTITUTION.md'), '视频插件 人格文件\n', 'utf8');
   writeFileSync(join(root, 'PARTNER.md'), '视频插件 人物文件\n', 'utf8');
@@ -18,6 +19,7 @@ test('GitMem 读穿能查到 notes，跳过 companion 投影与人格文件', ()
   assert.equal(hits.some((hit) => hit.path.includes('notes')), true);
   assert.equal(hits.some((hit) => hit.path.startsWith('companion')), false);
   assert.equal(hits.some((hit) => /CONSTITUTION|PARTNER/.test(hit.path)), false);
+  assert.deepEqual(searchGitmem(root, '她还在想 阵地转移', 2).map(hit => hit.line), [2, 1]);
 });
 
 test('workspaceFor 支持默认、相对与绝对路径', () => {

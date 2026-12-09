@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
 import QRCode from 'qrcode';
 
 const endpoint = 'https://passport.bilibili.com/x/passport-login/web/qrcode/';
@@ -38,7 +36,7 @@ export class BiliLogin {
     return { attempt: this.pending.id, image };
   }
 
-  async poll(id: unknown, file: string) {
+  async poll(id: unknown, save: (cookies: string) => void) {
     const attempt = this.pending;
     if (!attempt || id !== attempt.id || Date.now() >= attempt.expires) return expired;
     const { data, headers } = await request('poll?qrcode_key=' + encodeURIComponent(attempt.key));
@@ -56,14 +54,7 @@ export class BiliLogin {
       if (match) cookies.push({ name: match[1], value: match[2], domain: '.bilibili.com' });
     }
     if (!cookies.some(cookie => cookie.name === 'SESSDATA')) throw new Error('未收到有效登录凭据，请重新扫码');
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    const temp = file + '.' + randomUUID() + '.tmp';
-    try {
-      writeFileSync(temp, JSON.stringify(cookies), { flag: 'wx', mode: 0o600 });
-      renameSync(temp, file);
-    } finally {
-      rmSync(temp, { force: true });
-    }
+    save(Buffer.from(JSON.stringify(cookies), 'utf8').toString('base64url'));
     this.cancel();
     return { state: 'done' };
   }

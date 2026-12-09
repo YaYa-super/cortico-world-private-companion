@@ -8,7 +8,11 @@ import { create, defaults } from '../src/index.ts';
 test('扫码登录：等待、确认、过期重试、保存并立即切换账号；重开后仍有效', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'bili-login-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
-  const ctx = { id: 'companion', cfg: { ...defaults(), biliChannelEnabled: true }, dataDir: dir, botDir: dir };
+  const secrets = new Map<string, string>();
+  const ctx = { id: 'companion', cfg: { ...defaults(), biliChannelEnabled: true }, dataDir: dir, botDir: dir,
+    secret: (name: string) => secrets.get(name) ?? '',
+    storeSecret: (name: string, value: string) => secrets.set(name, value),
+  };
   const make = () => create(ctx as never).webUi!().invoke!;
   const invoke = make();
   let code = 86101;
@@ -34,7 +38,7 @@ test('扫码登录：等待、确认、过期重试、保存并立即切换账�
   const original = JSON.stringify([{name: 'SESSDATA', value: 'legacy', domain: '.bilibili.com'}]);
   writeFileSync(legacyFile, original);
   await make()('bili', 'status', []);
-  assert.equal(currentCookie, 'SESSDATA=legacy');
+  assert.doesNotMatch(currentCookie, /SESSDATA=legacy/);
   const start = () => invoke('bili', 'login_start', []) as Promise<{image: string; attempt: string}>;
   const poll = (id: string) => invoke('bili', 'login_poll', [id]);
   const first = await start();
@@ -49,7 +53,8 @@ test('扫码登录：等待、确认、过期重试、保存并立即切换账�
   code = 0;
   assert.deepEqual(await poll(first.attempt), {state: 'expired'});
   assert.deepEqual(await poll(second.attempt), {state: 'done'});
-  assert.equal(JSON.parse(readFileSync(file, 'utf8'))[0].value, 'fixture');
+  assert.equal(existsSync(file), false);
+  assert.equal(JSON.parse(Buffer.from(secrets.get('COMPANION_BILI_COOKIES')!, 'base64url').toString())[0].value, 'fixture');
   for (const view of [invoke, make()]) {
     await view('bili', 'status', []);
     assert.equal(currentCookie, 'SESSDATA=fixture');

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -13,27 +13,31 @@ function dirs() {
 
 test('OneBot 通道默认关闭，保存后能读回地址/开关', () => {
   const { root, dataDir, botDir } = dirs();
-  const channel = new OneBotChannel({ dataDir, botDir });
+  const channel = new OneBotChannel({ dataDir });
   const initial = channel.loadConfig();
   assert.equal(initial.enabled, false);
   assert.equal(initial.wsUrl, 'ws://127.0.0.1:3001');
   channel.saveConfig({ enabled: true, wsUrl: 'ws://127.0.0.1:3999' });
-  const again = new OneBotChannel({ dataDir, botDir }).loadConfig();
+  const again = new OneBotChannel({ dataDir }).loadConfig();
   assert.equal(again.enabled, true);
   assert.equal(again.wsUrl, 'ws://127.0.0.1:3999');
   assert.equal(channel.status().state, 'disabled');
   assert.ok(root.length > 0);
 });
 
-test('OneBot 首次读取旧 worlds.onebot 的地址与 token', () => {
+test('OneBot 忽略别的扩展配置，新 Token 通过专用密钥存储', () => {
   const { dataDir, botDir } = dirs();
   writeFileSync(join(botDir, 'config.json'), JSON.stringify({
     worlds: { onebot: { wsUrl: 'ws://127.0.0.1:3002', token: 'legacy-token' } },
   }), 'utf8');
-  const channel = new OneBotChannel({ dataDir, botDir });
+  let token = '';
+  const channel = new OneBotChannel({ dataDir, getToken: () => token, setToken: value => { token = value; } });
   const config = channel.loadConfig();
-  assert.equal(config.wsUrl, 'ws://127.0.0.1:3002');
-  assert.equal(config.token, 'legacy-token');
+  assert.equal(config.wsUrl, 'ws://127.0.0.1:3001');
+  assert.equal(config.token, '');
+  channel.saveConfig({ token: 'companion-token' });
+  assert.doesNotMatch(readFileSync(channel.configPath, 'utf8'), /companion-token/);
+  assert.equal(channel.loadConfig().token, 'companion-token');
   assert.equal(channel.status().hasToken, true);
 });
 
@@ -61,7 +65,7 @@ test('OneBot 消息段归一化：文本 / @ / 图片', () => {
 
 test('OneBot 接收策略按会话过滤', () => {
   const { dataDir, botDir } = dirs();
-  const channel = new OneBotChannel({ dataDir, botDir });
+  const channel = new OneBotChannel({ dataDir });
   channel.saveConfig({ receive: 'private:* group:123' });
   assert.equal(channel.accepts({ messageType: 'private', userId: '42', groupId: '' } as never), true);
   assert.equal(channel.accepts({ messageType: 'group', userId: '42', groupId: '123' } as never), true);

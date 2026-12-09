@@ -1,7 +1,7 @@
 /**
  * DeepSeek 语音转写：ASR。
  *
- * 不接本地语音模型；用现有 DeepSeek API Key 调官方接口：
+ * 用本扩展专用的 DeepSeek API Key 调官方接口：
  *   POST /v1/tools/asr  multipart file（16-bit PCM WAV / Ogg Opus，≤120s）
  */
 import { spawnSync } from 'node:child_process';
@@ -11,30 +11,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 export interface DeepSeekVoiceOptions {
-  botDir: string;
   baseUrl?: string;
-  keyFile?: string;
+  getKey: () => string;
 }
 
 export class DeepSeekVoice {
   private readonly baseUrl: string;
-  private readonly keyFile: string;
+  private readonly getKey: () => string;
 
   constructor(opts: DeepSeekVoiceOptions) {
     this.baseUrl = (opts.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '').replace(/\/v1$/, '');
-    this.keyFile = opts.keyFile || join(opts.botDir, '..', 'providers', 'deepseek', '.env');
-  }
-
-  private apiKey(): string {
-    if (process.env.DEEPSEEK_API_KEY?.trim()) return process.env.DEEPSEEK_API_KEY.trim();
-    if (!existsSync(this.keyFile)) return '';
-    try {
-      const raw = readFileSync(this.keyFile, 'utf8');
-      const hit = /^\s*DEEPSEEK_API_KEY\s*=\s*(.+?)\s*$/m.exec(raw);
-      return hit?.[1]?.replace(/^['"]|['"]$/g, '').trim() || '';
-    } catch {
-      return '';
-    }
+    this.getKey = opts.getKey;
   }
 
   private ffmpegPath(): string | null {
@@ -49,8 +36,8 @@ export class DeepSeekVoice {
   }
 
   async transcribe(path: string): Promise<{ text: string; error?: string }> {
-    const key = this.apiKey();
-    if (!key) return { text: '', error: '没有 DeepSeek API Key（DEEPSEEK_API_KEY 或 providers/deepseek/.env）' };
+    const key = this.getKey().trim();
+    if (!key) return { text: '', error: '请配置本扩展的 COMPANION_DEEPSEEK_API_KEY' };
     const ffmpeg = this.ffmpegPath();
     if (!ffmpeg) return { text: '', error: '没有找到 ffmpeg' };
     const dir = mkdtempSync(join(tmpdir(), 'coo-ds-asr-'));

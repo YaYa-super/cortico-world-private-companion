@@ -22,11 +22,11 @@ export function searchGitmem(workspace: string, query: string, limit = 5): Gitme
   const root = resolve(workspace);
   const q = String(query ?? '').trim().toLowerCase();
   if (!q || !existsSync(root)) return [];
-  const hits: GitmemHit[] = [];
+  const terms = [...new Set(q.split(/[\s\p{P}]+/u).filter(term => term.length >= 2))];
+  const hits: (GitmemHit & { score: number })[] = [];
   const skip = new Set(['.git', 'blobs', 'companion']);
   const skipFiles = new Set(['CONSTITUTION.md', 'PARTNER.md']);
   const walk = (dir: string): void => {
-    if (hits.length >= limit) return;
     let entries: import('node:fs').Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -34,7 +34,6 @@ export function searchGitmem(workspace: string, query: string, limit = 5): Gitme
       return;
     }
     for (const entry of entries) {
-      if (hits.length >= limit) return;
       if (entry.name.startsWith('.') || skip.has(entry.name)) continue;
       const abs = join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -45,10 +44,15 @@ export function searchGitmem(workspace: string, query: string, limit = 5): Gitme
       try {
         if (statSync(abs).size > 512 * 1024) continue;
         const lines = readFileSync(abs, 'utf8').split(/\r?\n/);
-        for (let i = 0; i < lines.length && hits.length < limit; i += 1) {
+        for (let i = 0; i < lines.length; i += 1) {
           const text = lines[i].trim();
-          if (!text || !text.toLowerCase().includes(q)) continue;
-          hits.push({ path: relative(root, abs), line: i + 1, text: text.slice(0, 240) });
+          const normalized = text.toLowerCase();
+          const score = normalized.includes(q) ? terms.length + 1
+            : terms.length > 1 ? terms.filter(term => normalized.includes(term)).length : 0;
+          if (!score) continue;
+          hits.push({ path: relative(root, abs), line: i + 1, text: text.slice(0, 240), score });
+          hits.sort((a, b) => b.score - a.score);
+          if (hits.length > limit) hits.pop();
         }
       } catch {
         // 单个文件读不了不影响其他文件
@@ -56,5 +60,5 @@ export function searchGitmem(workspace: string, query: string, limit = 5): Gitme
     }
   };
   walk(root);
-  return hits;
+  return hits.map(({ path, line, text }) => ({ path, line, text }));
 }

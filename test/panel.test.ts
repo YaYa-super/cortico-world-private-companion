@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { create, defaults } from '../src/index.ts';
 import { COMPANION_CONFIG_GROUPS } from '../src/config.ts';
@@ -23,6 +23,8 @@ function world(extraCfg: Record<string, unknown> = {}) {
     persist: () => {},
     restart: async () => {},
   } as never) as unknown as {
+    dataDir: string;
+    oneBot: import('../src/channels/onebot.ts').OneBotChannel;
     memoryStore: { add: (input: Record<string, unknown>) => unknown };
     invokeMemoryPanel: (panel: string, method: string, args: unknown[]) => Promise<Record<string, unknown>>;
     decideProactive: (...args: unknown[]) => Record<string, unknown>;
@@ -189,6 +191,48 @@ test('decideProactive 返回效用 terms 和 threshold', () => {
   assert.ok(Array.isArray(result.terms));
   assert.ok((result.terms as unknown[]).length >= 2);
   assert.equal(typeof result.threshold, 'number');
+});
+
+test('QQ 语音使用合成预览并发送 OneBot record，关掉桌面播放也能用', async (t) => {
+  const w = world({ qqChannelEnabled: true });
+  writeFileSync(join(dirname(w.dataDir), 'config.json'), JSON.stringify({
+    worlds: { 'gpt-sovits': { enabled: true, playLocally: false } },
+  }));
+  const wav = Buffer.from('RIFF-test-WAVE');
+  const preview = t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.match(url, /gpt-sovits\/panels\/voice\/rvcTest$/);
+    return new Response(wav, { headers: { 'content-type': 'audio/wav' } });
+  });
+  const call = t.mock.method(w.oneBot, 'call', async () => ({}));
+  const send = w.tools().find(tool => tool.name === 'qq_send')!;
+  assert.match(String(await send.handler({ target_type: 'private', target_id: '12345', text: '你好', voice: true })), /已发送语音/);
+  assert.deepEqual(call.mock.calls[0].arguments, ['send_private_msg', {
+    user_id: '12345', message: [{ type: 'record', data: { file: 'base64://' + wav.toString('base64') } }],
+  }]);
+  assert.match(String(await send.handler({ target_type: 'group', target_id: '23456', text: '你好' })), /已发送到群/);
+  assert.equal(preview.mock.callCount(), 1);
+  assert.equal(call.mock.calls[1].arguments[0], 'send_group_msg');
+});
+
+test('记忆查询零命中也留下可查的日志', async () => {
+  const w = world();
+  const recall = w.tools().find(tool => tool.name === 'companion_recall')!;
+  assert.match(String(await recall.handler({ query: '没有写入过的事情' })), /没找到/);
+  const mind = await w.invokeMemoryPanel('life', 'mind', [10, 'memory']);
+  assert.ok((mind.events as Array<{ refs: Record<string, unknown> }>).some(event =>
+    event.refs.query === '没有写入过的事情' && event.refs.hits === 0));
+});
+
+test('普通群聊生成的主动候选不包含发言人的名字或正文', async () => {
+  const w = world({ qqChannelEnabled: true }) as unknown as {
+    state: { pendingTrigger: { reason: string } };
+    handleQqMessage(message: Record<string, unknown>): Promise<void>;
+  };
+  await w.handleQqMessage({
+    at: new Date().toISOString(), messageType: 'group', userId: '12345', groupId: '98765', messageId: '1',
+    nickname: '群友昵称', text: '这段群聊正文不能成为内部指令', imageKeys: [],
+  });
+  assert.equal(w.state.pendingTrigger.reason, 'QQ 群里有新消息');
 });
 
 

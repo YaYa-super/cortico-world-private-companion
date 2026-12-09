@@ -45,7 +45,6 @@ import { TogetherBrowser, type TogetherStatus } from './channels/together.ts';
 import { Lookahead, PreviewModel, PreviewSource } from './channels/together-lookahead.ts';
 import { DeepSeekVoice } from './channels/deepseek-voice.ts';
 import { askWithWebSearch, formatWebAnswer } from './channels/web-search.ts';
-import { resolveDeepSeekKey } from './channels/web-key.ts';
 import { cropSprite, gifFrames, imageForVision, imageHasContent, montageImages } from './channels/image-view.ts';
 import { BLOCKED_ACTIONS, findOneBotAction, searchOneBotActions, validateActionParams } from './channels/onebot-catalog.ts';
 import { fetchWeather, weatherTrigger } from './weather.ts';
@@ -203,42 +202,24 @@ export class CompanionWorld implements World {
     this.ctx = ctx;
     const base = typeof ctx.dataDir === 'string' && ctx.dataDir ? ctx.dataDir : '.';
     this.dataDir = join(base, 'private-companion');
-    this.oneBot = new OneBotChannel({ dataDir: this.dataDir, botDir: ctx.botDir });
+    this.oneBot = new OneBotChannel({
+      dataDir: this.dataDir,
+      getToken: () => ctx.secret?.('COMPANION_ONEBOT_TOKEN') ?? '',
+      setToken: token => ctx.storeSecret('COMPANION_ONEBOT_TOKEN', token),
+    });
     this.biliLoginFile = join(this.dataDir, 'bili', 'cookies.json');
-    const biliCookie = this.cfg().biliCookieFile || (existsSync(this.biliLoginFile)
-      ? this.biliLoginFile : join(ctx.botDir, 'data', 'bili-video-pro', 'cookies.json'));
-    this.bili = new BiliReadClient({ cookieFile: biliCookie });
+    const biliCookie = this.cfg().biliCookieFile;
+    this.bili = biliCookie ? new BiliReadClient({ cookieFile: biliCookie }) : new BiliReadClient({
+      cookieFile: this.biliLoginFile,
+      cookieSecret: ctx.secret?.('COMPANION_BILI_COOKIES'),
+    });
     this.biliWatch = new BiliWatchLedger(join(this.dataDir, 'bili', 'watch-ledger.jsonl'));
-    try {
-      const oldState = join(ctx.botDir, 'data', 'bili-video-pro', 'selfwatch.json');
-      if (existsSync(oldState)) {
-        const parsed = JSON.parse(readFileSync(oldState, 'utf8')) as Record<string, unknown>;
-        const watched = Array.isArray(parsed.watched) ? parsed.watched.map(String) : [];
-        const fingerprints = parsed.fingerprints && typeof parsed.fingerprints === 'object'
-          ? Object.values(parsed.fingerprints as Record<string, unknown>).map(String) : [];
-        this.biliWatch.importLegacy(watched, fingerprints);
-      }
-    } catch { /* 旧状态坏了不影响新账本 */ }
     this.together = new TogetherBrowser({ dataDir: this.dataDir, edgePath: this.cfg().biliBrowserPath || '' });
     this.voice = new DeepSeekVoice({
-      botDir: ctx.botDir,
       baseUrl: this.cfg().deepseekBaseUrl || 'https://api.deepseek.com',
-      keyFile: this.cfg().deepseekKeyFile || undefined,
+      getKey: () => ctx.secret?.('COMPANION_DEEPSEEK_API_KEY') ?? '',
     });
-    let ownerUid = String(this.cfg().biliOwnerUid || '').trim();
-    if (!ownerUid) {
-      try {
-        const configPath = join(ctx.botDir, 'config.json');
-        if (existsSync(configPath)) {
-          const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-          const worlds = config.worlds && typeof config.worlds === 'object' ? config.worlds as Record<string, unknown> : {};
-          const bili = worlds['bili-video-pro'] && typeof worlds['bili-video-pro'] === 'object' ? worlds['bili-video-pro'] as Record<string, unknown> : {};
-          const owner = bili.owner && typeof bili.owner === 'object' ? bili.owner as Record<string, unknown> : {};
-          ownerUid = String(owner.uid || '').trim();
-        }
-      } catch { /* ignore */ }
-    }
-    this.biliOwnerUid = ownerUid;
+    this.biliOwnerUid = String(this.cfg().biliOwnerUid || '').trim();
     this.oneBot.onMessage = (message) => this.handleQqMessage(message);
     this.oneBot.loadConfig();
     this.memoryStore = new MemoryStore(join(this.dataDir, 'memory'), undefined, { lock: true });
@@ -666,9 +647,10 @@ export class CompanionWorld implements World {
     if (method === 'login_start' || method === 'login_poll') {
       if (this.cfg().biliCookieFile) throw new Error('当前使用设置中指定的 Cookie 文件。要扫码登录，请先清空该路径。');
       if (method === 'login_start') return this.biliLogin.start();
-      const result = await this.biliLogin.poll(list[0], this.biliLoginFile);
-      if (result.state === 'done') this.bili = new BiliReadClient({ cookieFile: this.biliLoginFile });
-      return result;
+      return this.biliLogin.poll(list[0], cookieSecret => {
+        this.ctx.storeSecret('COMPANION_BILI_COOKIES', cookieSecret);
+        this.bili = new BiliReadClient({ cookieSecret });
+      });
     }
     if (method === 'status' || method === 'refresh' || method === 'design') {
       let nav = { loggedIn: false, name: '', mid: '' };
@@ -2412,7 +2394,7 @@ export class CompanionWorld implements World {
     const lastSent = Date.parse(this.state.lastProactiveAt ?? '');
     if (Number.isFinite(lastSent) && now.getTime() - lastSent < CONTACT_GAP_MS) return false;
     const sinceTalkMs = lastUserAt ? now.getTime() - lastUserAt : null;
-    const reason = trigger.reason;
+    const reason = trigger.source === 'qq' ? 'QQ 群里有新消息' : trigger.reason;
     // 身体触发是“她自己的事”，不该被社交打扰成本拦住：低精力直接去休息。
     if (trigger.key === 'body:low-energy') {
       this.state.activity = '打盹';
@@ -2734,7 +2716,7 @@ export class CompanionWorld implements World {
       const key = `qq:group:${message.groupId}:${message.messageId}`;
       this.state.pendingTrigger = {
         key,
-        reason: `QQ 群里 ${message.nickname} 说：${(spoken || '[空消息]').slice(0, 80)}`,
+        reason: 'QQ 群里有新消息',
         source: 'qq',
         salience: 0.55,
         at,
@@ -2745,7 +2727,7 @@ export class CompanionWorld implements World {
           .slice(-100),
       );
       this.state.proactiveDueAt = null;
-      this.mind('trigger', `QQ 群触发：${message.nickname}`, { trigger: key, source: 'qq', salience: 0.55 });
+      this.mind('trigger', 'QQ 群里有新消息', { trigger: key, source: 'qq', salience: 0.55 });
     }
     if (this.host) {
       // 私聊/被 @：直接交给主 session；普通群聊只归档，由 utility 的 pendingTrigger 决定。
@@ -3007,10 +2989,10 @@ export class CompanionWorld implements World {
     }, message => host.log.warn('[companion] ' + message));
   }
 
-  private async previewVoice(text: string, signal: AbortSignal): Promise<string> {
+  private async previewVoice(text: string, signal: AbortSignal, respectLocalPlayback = true): Promise<string> {
     const settings = JSON.parse(readFileSync(join(this.ctx.botDir, 'config.json'), 'utf8'));
     const speech = settings.worlds?.['gpt-sovits'];
-    if (!speech?.enabled || speech.playLocally === false) return '';
+    if (!speech?.enabled || (respectLocalPlayback && speech.playLocally === false)) return '';
     const port = Number(settings.web?.port) || 17788;
     // The voice panel returns the current voice as WAV without playing it on the desktop.
     const response = await fetch(`http://127.0.0.1:${port}/api/webui/providers/world:gpt-sovits/panels/voice/rvcTest`, {
@@ -3967,8 +3949,8 @@ export class CompanionWorld implements World {
     if (!cfg.webSearchEnabled) return '按需联网已关闭。';
     const question = trimText(args.question, 300);
     if (!question) return '没给要查的问题。';
-    const { key } = resolveDeepSeekKey(this.ctx.botDir, (name) => this.ctx.secret(name));
-    if (!key) return '联网没配好：没找到 DEEPSEEK_API_KEY。先确认 Coopanion 的 DeepSeek 连接是好的，不要编造答案。';
+    const key = this.ctx.secret?.('COMPANION_DEEPSEEK_API_KEY')?.trim();
+    if (!key) return '联网需要配置本扩展的 COMPANION_DEEPSEEK_API_KEY。';
     try {
       const result = await askWithWebSearch(question, {
         apiKey: key,
@@ -4326,6 +4308,13 @@ public static class IdleCheck {
     const text = trimText(args.text, 1000);
     if (!targetId || !text) return 'qq_send 需要 target_id 和 text。';
     try {
+      if (args.voice === true) {
+        if (text.length > 200) return 'QQ 语音最多 200 字。';
+        const wav = await this.previewVoice(text, AbortSignal.timeout(30_000), false);
+        if (!wav) return '语音合成未成功，请检查 GPT-SoVITS 的语音预览。';
+        await this.oneBot.sendVoice(targetType, targetId, Buffer.from(wav, 'base64'));
+        return `已发送语音到${targetType === 'group' ? '群' : 'QQ'} ${targetId}。`;
+      }
       if (targetType === 'group') await this.oneBot.sendGroup(targetId, text);
       else await this.oneBot.sendPrivate(targetId, text);
       return `已发送到${targetType === 'group' ? '群' : 'QQ'} ${targetId}。`;
@@ -4487,16 +4476,17 @@ public static class IdleCheck {
           Math.min(5, limit),
         );
         if (legacy.length) {
-          this.mind('memory', `主库没命中，GitMem 旧档案命中 ${legacy.length} 条`, { query });
+          this.mind('memory', `主库没命中，GitMem 旧档案命中 ${legacy.length} 条`, { query, hits: 0, gitmemHits: legacy.length });
           return ['主记忆没命中；以下是 GitMem 旧档案（只读，不是主库）：']
             .concat(legacy.map((hit) => `[GitMem/${hit.path}:${hit.line}] ${hit.text}`))
             .join('\n');
         }
       }
+      this.mind('memory', `检索「${query}」命中 0 条`, { query, hits: 0, gitmemHits: 0 });
       return `记忆里没找到「${query}」。可以换个说法，或者直接问对方。`;
     }
     this.memoryStore.markUsed(hits.flatMap((hit) => (hit.id ? [hit.id] : [])));
-    this.mind('memory', `检索「${query}」命中 ${hits.length} 条`, { query });
+    this.mind('memory', `检索「${query}」命中 ${hits.length} 条`, { query, hits: hits.length });
     const label: Record<string, string> = {
       episode: '经历', fact: '事实', person: '人物', thread: '约定', self: '自我', rule: '规则',
     };

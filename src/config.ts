@@ -32,7 +32,6 @@ export interface CompanionConfig {
   /** 原生 QQ：自动转写收到的语音。 */
   qqTranscribeVoice: boolean;
   deepseekBaseUrl: string;
-  deepseekKeyFile: string;
   /** 按需联网问答；默认开启，模型只在需要最新信息时调用。 */
   webSearchEnabled: boolean;
   webSearchModel: string;
@@ -173,7 +172,6 @@ export const COMPANION_DEFAULTS: CompanionConfig = {
   biliDailyComments: 3,
   qqTranscribeVoice: true,
   deepseekBaseUrl: 'https://api.deepseek.com',
-  deepseekKeyFile: '',
   webSearchEnabled: true,
   webSearchModel: 'deepseek-flash',
   webSearchMaxSearches: 3,

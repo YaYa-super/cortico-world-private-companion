@@ -5,7 +5,7 @@
 > 把 AstrBot 插件 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（中文名同样是「我会永远陪着你」）里
 > **“有自己的生活、会在合适的时候主动开口”** 这套机制，独立实现成 Coopanion 的 World 扩展。
 
-npm：`cortico-world-private-companion` · 当前 `0.11.1`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
+npm：`cortico-world-private-companion` · 当前 `0.12.0`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
 
 ## 致谢与来源
 
@@ -23,6 +23,8 @@ npm：`cortico-world-private-companion` · 当前 `0.11.1`。首次升级请先�
 - **B站**：点击「扫码登录」，使用手机哔哩哔哩 App 扫码并确认。昵称出现后即可使用观看记录等账号功能。登录态保存在本扩展的数据目录，下次启动自动读取。
 - **已有 B站 Cookie 文件**：可以继续在设置中指定文件，重启后生效。留空时优先使用扫码保存的账号。
 - **QQ**：在 OneBot 实现中开启正向 WebSocket 服务端，将其地址和 Token 填入 QQ 页签的「连接设置」，点击「保存设置」再点「连接」。
+- **迁移到独立凭据**：以前依赖其他扩展登录态的用户，请在本扩展 B 站页扫码，或显式指定自己的 Cookie 文件，主人 UID 也在本扩展单独填写。QQ 新填的 Token 保存为 `COMPANION_ONEBOT_TOKEN`。开启 QQ 语音转写或按需联网时，在当前部署的 `.env` 中配置 `COMPANION_DEEPSEEK_API_KEY`。
+- **发 QQ 语音**：配置 GPT-SoVITS 并确认语音预览可用后，`qq_send` 可传 `voice: true` 发送 OneBot 语音段。
 
 在「试验性功能 → 本地视觉模型」下方可以开启「QQ 表情包和图片优先使用本地视觉模型」。默认关闭。开启后优先发送本地生成的文字描述，减少主模型的图片 token 消耗。识别速度和效果取决于本机硬件及模型，识别失败时回退到原有看图方式。
 
@@ -107,7 +109,7 @@ QQ 和 B站都可以单独关闭；只开记忆也完整可用，打开通道后
 ```powershell
 cd "D:\Coopanion\data\extensions"
 # package.json → dependencies 加：
-#   "cortico-world-private-companion": "^0.11.1"
+#   "cortico-world-private-companion": "^0.12.0"
 node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-frozen-lockfile
 ```
 

@@ -150,7 +150,6 @@ function asString(value: unknown, fallback = ''): string {
 
 export class OneBotChannel {
   private readonly dir: string;
-  private readonly legacyConfig: string;
   private readonly media: ChannelMediaStore;
   private config: OneBotChannelConfig = { ...DEFAULT_CONFIG };
   private socket: WebSocket | null = null;
@@ -169,9 +168,11 @@ export class OneBotChannel {
   private lastEventAt: string | null = null;
   private eventCount = 0;
 
-  constructor(opts: { dataDir: string; botDir: string }) {
+  private readonly opts: { getToken?: () => string; setToken?: (token: string) => void };
+
+  constructor(opts: { dataDir: string; getToken?: () => string; setToken?: (token: string) => void }) {
+    this.opts = opts;
     this.dir = join(opts.dataDir, 'channels');
-    this.legacyConfig = join(opts.botDir, 'config.json');
     this.media = new ChannelMediaStore(join(opts.dataDir, 'media', 'onebot'));
   }
 
@@ -179,36 +180,17 @@ export class OneBotChannel {
     return join(this.dir, 'onebot.json');
   }
 
-  private legacy(): Partial<OneBotChannelConfig> {
-    const parsed = readJson(this.legacyConfig);
-    const worlds = parsed?.worlds;
-    const onebot = worlds && typeof worlds === 'object' ? (worlds as Record<string, unknown>).onebot : null;
-    if (!onebot || typeof onebot !== 'object') return {};
-    const section = onebot as Record<string, unknown>;
-    const conversations = section.conversations && typeof section.conversations === 'object'
-      ? section.conversations as Record<string, unknown> : {};
-    return {
-      wsUrl: asString(section.wsUrl),
-      token: asString(section.token) || process.env.ONEBOT_TOKEN || '',
-      receive: asString(conversations.receive),
-    };
-  }
-
   loadConfig(): OneBotChannelConfig {
     const saved = readJson(this.configPath);
-    const legacy = this.legacy();
     const merged: OneBotChannelConfig = {
       ...DEFAULT_CONFIG,
-      ...(legacy.wsUrl ? { wsUrl: legacy.wsUrl } : {}),
-      ...(legacy.token ? { token: legacy.token } : {}),
-      ...(legacy.receive ? { receive: legacy.receive } : {}),
       ...(saved ? {
         enabled: saved.enabled === true,
         wsUrl: asString(saved.wsUrl, DEFAULT_CONFIG.wsUrl),
-        token: asString(saved.token) || asString(legacy.token),
-        receive: asString(saved.receive) || asString(legacy.receive) || DEFAULT_CONFIG.receive,
+        receive: asString(saved.receive) || DEFAULT_CONFIG.receive,
         sttCommand: asString(saved.sttCommand),
       } : {}),
+      token: this.opts.getToken?.() || asString(saved?.token),
     };
     this.config = merged;
     return merged;
@@ -216,16 +198,22 @@ export class OneBotChannel {
 
   saveConfig(patch: Partial<OneBotChannelConfig>): OneBotChannelConfig {
     this.loadConfig();
+    const newToken = patch.token?.trim();
+    if (newToken) {
+      if (!this.opts.setToken) throw new Error('当前宿主无法保存 QQ Token');
+      this.opts.setToken(newToken);
+    }
     this.config = {
       ...this.config,
       ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
       ...(typeof patch.wsUrl === 'string' ? { wsUrl: patch.wsUrl.trim() || DEFAULT_CONFIG.wsUrl } : {}),
-      ...(typeof patch.token === 'string' ? { token: patch.token.trim() } : {}),
+      ...(newToken ? { token: newToken } : {}),
       ...(typeof patch.receive === 'string' ? { receive: patch.receive.trim() || DEFAULT_CONFIG.receive } : {}),
       ...(typeof patch.sttCommand === 'string' ? { sttCommand: patch.sttCommand.trim() } : {}),
     };
     mkdirSync(this.dir, { recursive: true });
-    writeFileSync(this.configPath, `${JSON.stringify(this.config, null, 2)}\n`, 'utf8');
+    const saved = { ...this.config, token: newToken || this.opts.getToken?.() ? undefined : this.config.token };
+    writeFileSync(this.configPath, `${JSON.stringify(saved, null, 2)}\n`, 'utf8');
     return { ...this.config };
   }
 
@@ -234,7 +222,7 @@ export class OneBotChannel {
       state: this.state,
       enabled: this.config.enabled,
       wsUrl: this.config.wsUrl,
-      hasToken: Boolean(this.config.token || process.env.ONEBOT_TOKEN),
+      hasToken: Boolean(this.config.token),
       ...this.statusExtra,
       eventCount: this.eventCount,
       lastEventAt: this.lastEventAt,
@@ -322,9 +310,8 @@ export class OneBotChannel {
     return this.call('send_group_msg', { group_id: groupId, message: text });
   }
 
-  async sendVoice(targetType: 'private' | 'group', targetId: string, path: string): Promise<unknown> {
-    const file = path.replace(/\\/g, '/');
-    const message = [{ type: 'record', data: { file: `file:///${file.replace(/^\/+/, '')}` } }];
+  async sendVoice(targetType: 'private' | 'group', targetId: string, audio: Buffer): Promise<unknown> {
+    const message = [{ type: 'record', data: { file: `base64://${audio.toString('base64')}` } }];
     return targetType === 'group'
       ? this.call('send_group_msg', { group_id: targetId, message })
       : this.call('send_private_msg', { user_id: targetId, message });

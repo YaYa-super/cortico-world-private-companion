@@ -646,7 +646,7 @@
     },
     {
       "name": "qq_send",
-      "description": "通过原生 QQ 通道发一条文本消息。target_type=private 用 QQ 号，group 用群号。",
+      "description": "通过 QQ 通道发文字，或设 voice=true 用已配置的 GPT-SoVITS 发送语音。target_type=private 用 QQ 号，group 用群号。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -666,6 +666,10 @@
           "text": {
             "type": "string",
             "description": "要发的内容"
+          },
+          "voice": {
+            "type": "boolean",
+            "description": "明确要发 QQ 语音时设为 true，正文最多 200 字。省略时发文字。"
           }
         },
         "required": [
@@ -677,7 +681,7 @@
       "tags": [
         "speak"
       ],
-      "summary": "通过原生 QQ 通道发文本。"
+      "summary": "通过 QQ 通道发文字或语音。"
     },
     {
       "name": "bili_search",
