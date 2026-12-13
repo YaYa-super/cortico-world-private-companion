@@ -12,7 +12,7 @@ export interface IdleOpportunity {
   account: BiliReadClient;
   modes: string[];
   qqAccount: string;
-  watchInterest?: WatchInterest;
+  watchInterests: WatchInterest[];
 }
 
 export interface IdleHistory {
@@ -20,9 +20,34 @@ export interface IdleHistory {
   day?: string;
   cues?: string[];
   lastWatch?: { bvid: string; title: string; choice: 'discover' | 'rewatch'; reason: string };
-  watchInterest?: WatchInterest;
+  watchInterests?: WatchInterest[];
+  watchInterest?: WatchInterest; // 旧版单条记录
   qzoneDay?: string;
   qzoneText?: string;
+}
+
+const INTEREST_LIFETIME_MS = 7 * 86_400_000;
+export const INTEREST_LIMIT = 5;
+
+// 每个邀请持有固定顺序。写回时按 watchId 定位，不能拿过时的序号删另一条。
+export function activeInterests(history: IdleHistory, now: number, added?: WatchInterest): WatchInterest[] {
+  const items = Array.isArray(history.watchInterests) ? history.watchInterests : [];
+  const candidates = [added, ...items, history.watchInterest]
+    .filter((item): item is WatchInterest => {
+      if (!item?.watchId || typeof item.text !== 'string' || !item.text.trim()) return false;
+      const age = now - Date.parse(item.at);
+      return age >= 0 && age < INTEREST_LIFETIME_MS;
+    }).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const kept: WatchInterest[] = [];
+  const keys = new Set<string>();
+  for (const item of candidates) {
+    const key = item.text.replace(/\s+/g, '');
+    if (keys.has(key) || kept.some(old => old.watchId === item.watchId)) continue;
+    kept.push(item);
+    keys.add(key);
+    if (kept.length === INTEREST_LIMIT) break;
+  }
+  return kept;
 }
 
 export function shortlist(items: IdleVideo[], min: number, max: number): IdleVideo[] {
@@ -47,7 +72,10 @@ export async function idleVideoMenu(account: BiliReadClient, ledger: BiliWatchLe
   min: number, max: number, popularFallback = true): Promise<IdleVideoMenu> {
   const [history, hits] = await Promise.all([
     account.history(30).catch(() => []),
-    topics ? account.search(topics, 16).catch(() => []) : [],
+    topics ? account.search(topics, 16).catch(error => {
+      if (!popularFallback) throw error;
+      return [];
+    }) : [],
   ]);
   const seen = new Set(history.map((item) => item.bvid));
   const fresh = (items: IdleVideo[]) => shortlist(items.filter((item) => !seen.has(item.bvid) && !ledger.find(item)), min, max);

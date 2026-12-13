@@ -24,7 +24,8 @@
               "discover",
               "rewatch",
               "find_old",
-              "find_new"
+              "find_new",
+              "drop_interest"
             ]
           },
           "bvid": {
@@ -42,9 +43,15 @@
             "type": "boolean",
             "description": "抽帧失败时是否愿意只看文字"
           },
+          "interest_index": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "description": "接续哪一条就填邀请中的编号，搜索和选片都填，可选短片或直接填已知新片 BV。放弃才用 drop_interest 加编号，暂缓不用填。"
+          },
           "continue_interest": {
             "type": "boolean",
-            "description": "选择新片或重看时，确实在接续本次邀请里的旧念头才设为 true。看完后收起该念头。"
+            "description": "兼容单条念头。多条时使用 interest_index。"
           },
           "reason": {
             "type": "string",

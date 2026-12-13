@@ -13,6 +13,7 @@ import {
   appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
   readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { formatLocal } from './time.ts';
 
@@ -424,6 +425,28 @@ function cleanDetails(kind: MemoryKind, raw: unknown): MemoryDetails | undefined
   return Object.keys(out).length ? out : undefined;
 }
 
+// 保留纯数字 .lock，旧版维护脚本也能识别。文件身份区分同一 PID 的不同实例。
+function lockStamp(file: string) {
+  const st = statSync(file, { bigint: true });
+  return { key: [st.dev, st.ino, st.birthtimeNs, st.mtimeNs].join('-'), at: Number(st.mtimeMs) };
+}
+
+function staleOwner(pid: number, writtenAt: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); }
+  catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; }
+  // PID 仍活着时，只在能证明它晚于锁文件启动时回收；查不到则保守只读。
+  if (pid === process.pid) return performance.timeOrigin > writtenAt + 2000;
+  if (process.platform !== 'win32') return false;
+  try {
+    const exe = join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const started = execFileSync(exe, ['-NoProfile', '-NonInteractive', '-Command',
+      '([DateTimeOffset](Get-Process -Id ' + pid + ' -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds()'],
+      { encoding: 'utf8', timeout: 4000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    return Number(started.trim()) > writtenAt + 2000;
+  } catch { return false; }
+}
+
 export class MemoryStore {
   private readonly dir: string;
   private readonly log: (message: string) => void;
@@ -436,60 +459,54 @@ export class MemoryStore {
   private byHash = new Map<string, string>();
   /** 正式文件损坏且没有可回退备份时的说明；非空期间拒绝写入。 */
   private loadError: string | null = null;
-  private lockHeld = false;
+  private lockKey?: string;
 
   constructor(dir: string, log?: (message: string) => void, opts: { lock?: boolean } = {}) {
     this.dir = dir;
     this.log = log ?? (() => {});
     if (opts.lock) this.acquireLock();
-    this.load();
+    try { this.load(); } catch (e) { this.close(); throw e; }
   }
 
-  /** 单实例写锁：World 持有；CLI 在 Coopanion 运行时会被拒绝，避免整文件 last-write-wins。 */
   private acquireLock(): void {
     const file = this.file('.lock');
     try {
       mkdirSync(this.dir, { recursive: true });
-      const existing = (() => {
-        try { return readFileSync(file, 'utf8').trim(); } catch { return ''; }
-      })();
-      if (existing && existing !== String(process.pid)) {
-        let alive = true;
-        try {
-          process.kill(Number(existing), 0);
-        } catch (error) {
-          // ESRCH = 进程已不存在；EPERM 说明进程还活着（只是没权限发信号），不能抢锁。
-          alive = (error as NodeJS.ErrnoException)?.code === 'EPERM';
-        }
-        if (alive) {
-          this.loadError = `记忆库正被另一个进程使用（pid ${existing}），本次只读。请先退出 Coopanion 再跑维护脚本。`;
+      if (existsSync(file)) {
+        const stamp = lockStamp(file);
+        const existing = readFileSync(file, 'utf8').trim();
+        if (!staleOwner(Number(existing), stamp.at)) {
+          this.loadError = '记忆库已被占用或锁归属不明（pid ' + (existing || '未知') + '），本次只读。';
           return;
         }
-        rmSync(file, { force: true });
+        // 两个启动者可能同时看到同一把旧锁。串行回收，并在删除前再次检查文件身份。
+        const claim = file + '.recover-' + stamp.key;
+        const fd = openSync(claim, 'wx');
+        try {
+          if (lockStamp(file).key !== stamp.key) throw new Error('锁已更换');
+          rmSync(file);
+        } finally { closeSync(fd); rmSync(claim, { force: true }); }
       }
-      if (existing === String(process.pid)) {
-        // 同进程里已有实例持锁：复用它，但本实例不负责删除。
-        this.lockHeld = false;
-        return;
-      }
-      const fd = openSync(file, 'wx');
-      try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
-      this.lockHeld = true;
+      writeFileSync(file, String(process.pid), { flag: 'wx' });
+      this.lockKey = lockStamp(file).key;
     } catch (error) {
-      this.loadError = `记忆库加锁失败：${error instanceof Error ? error.message : String(error)}`;
+      this.loadError = '记忆库加锁失败：' + (error instanceof Error ? error.message : String(error));
     }
   }
 
-  close(): void {
-    if (!this.lockHeld) return;
-    this.lockHeld = false;
+  private ownsLock(): boolean {
+    const file = this.file('.lock');
     try {
-      const owner = readFileSync(this.file('.lock'), 'utf8').trim();
-      if (owner !== String(process.pid)) return;
-      rmSync(this.file('.lock'), { force: true });
-    } catch {
-      // 文件已不在或读不到：不阻塞退出
-    }
+      return this.lockKey === lockStamp(file).key && readFileSync(file, 'utf8').trim() === String(process.pid);
+    } catch { return false; }
+  }
+
+  close(): void {
+    if (!this.lockKey) return;
+    this.loadError ??= '记忆库已关闭，不能继续写入。';
+    try { if (this.ownsLock()) rmSync(this.file('.lock'), { force: true }); }
+    catch { /* 退出时不删除无法确认归属的锁 */ }
+    this.lockKey = undefined;
   }
 
   private file(name: string): string {
@@ -533,7 +550,7 @@ export class MemoryStore {
       this.records = parse(main);
       return;
     } catch (error) {
-      if (this.loadError) {
+      if (this.loadError || (!this.lockKey && existsSync(this.file('.lock')))) {
         this.records = [];
         return;
       }
@@ -635,6 +652,8 @@ export class MemoryStore {
   }
 
   private assertWritable(): void {
+    if (!this.lockKey && existsSync(this.file('.lock'))) this.loadError ??= '记忆库已有写入者，本次只读。';
+    if (this.lockKey && !this.ownsLock()) this.loadError ??= '记忆库写锁已失效，本次只读。';
     if (this.loadError) throw new Error(this.loadError);
   }
 
@@ -669,6 +688,7 @@ export class MemoryStore {
   }
 
   private saveMeta(): void {
+    this.assertWritable();
     try {
       mkdirSync(this.dir, { recursive: true });
       this.writeAtomic(this.file('meta.json'), JSON.stringify({
@@ -689,6 +709,7 @@ export class MemoryStore {
   }
 
   set eventCursor(cursor: number) {
+    this.assertWritable();
     if (Number.isFinite(cursor) && cursor >= this.lastCursor) {
       this.lastCursor = cursor;
       this.saveMeta();
@@ -697,6 +718,7 @@ export class MemoryStore {
 
   /** 宿主事件库回退（清库/恢复备份）时重置游标。 */
   resetCursor(cursor: number): void {
+    this.assertWritable();
     this.lastCursor = Number.isFinite(cursor) ? cursor : 0;
     this.saveMeta();
   }
@@ -774,6 +796,7 @@ export class MemoryStore {
   }
 
   add(input: Partial<MemoryRecord> & { text: string; kind?: MemoryKind }): AddResult {
+    this.assertWritable();
     const list = this.prepare([input]);
     if (!list.records.length) return { added: false, id: '' };
     const record = list.records[0];
@@ -920,6 +943,7 @@ export class MemoryStore {
 
   /** 批量追加事件，只写一次盘；cursor 已存在则跳过。 */
   appendEvents(list: Array<{ text: string; scope?: string; source?: string; ts?: string; cursor?: number }>): number {
+    this.assertWritable();
     const fresh: RawEvent[] = [];
     const seen = new Set<string>();
     for (const item of list) {
@@ -1102,7 +1126,8 @@ export class MemoryStore {
   }
 
   markUsed(ids: string[], cooldownHours = 6): number {
-    if (!ids.length) return 0;
+    if (!ids.length || this.loadError) return 0;
+    this.assertWritable();
     const set = new Set(ids);
     const cutoff = Date.now() - Math.max(0, cooldownHours) * 3_600_000;
     let changed = 0;
@@ -1121,6 +1146,7 @@ export class MemoryStore {
 
   /** 衰减扫描：低强度且长期未用的非规则记录标记 archived（不删）。 */
   decaySweep(): number {
+    this.assertWritable();
     const now = Date.now();
     let marked = 0;
     for (const record of this.records) {
@@ -1262,6 +1288,7 @@ export class MemoryStore {
    * 高权重（importance>0.8）、rule/person/thread、legacy/recap/musing 不参与。
    */
   mergeSimilarEpisodes(limit = 2, minCluster = 3, threshold = 0.5): number {
+    this.assertWritable();
     if (minCluster < 2 || minCluster > 6) return 0;
     const sim = Math.min(0.95, Math.max(0.2, Number(threshold) || 0.5));
     const candidates = this.records.filter((record) => record.kind === 'episode'
@@ -1346,6 +1373,7 @@ export class MemoryStore {
 
   /** 撤销一次合并：恢复原文、删掉摘要。返回恢复的原文条数。 */
   unmerge(summaryId: string): number {
+    this.assertWritable();
     const summary = this.records.find((record) => record.id === summaryId && record.details?.merged === true);
     if (!summary) return 0;
     let restored = 0;
@@ -1377,6 +1405,7 @@ export class MemoryStore {
 
   /** 按 id 收尾/更新一个 thread；供 companion_thread 工具使用。 */
   updateThread(id: string, patch: { status?: 'open' | 'done' | 'dropped'; what?: string; due?: string }): boolean {
+    this.assertWritable();
     const record = this.records.find((item) => item.id === id && item.kind === 'thread');
     if (!record) return false;
     const oldStatus = record.details?.status;
@@ -1411,6 +1440,7 @@ export class MemoryStore {
   }
 
   private removeWhere(predicate: (record: MemoryRecord) => boolean): number {
+    this.assertWritable();
     const before = this.records.length;
     const kept = this.records.filter((record) => !predicate(record));
     const removed = before - kept.length;
@@ -1430,6 +1460,7 @@ export class MemoryStore {
 
   /** 裁剪过期原始事件；非法参数直接返回 0，不误删。 */
   prune(retentionDays: number): number {
+    this.assertWritable();
     const days = Number(retentionDays);
     if (!Number.isFinite(days) || days < 1) return 0;
     const cutoff = Date.now() - days * 86_400_000;
@@ -1455,6 +1486,7 @@ export class MemoryStore {
 
   /** 每天最多自动裁剪一次；由 world 的 tick 调用。 */
   maybePrune(retentionDays: number): number {
+    if (this.loadError) return 0;
     const today = new Date().toISOString().slice(0, 10);
     if (this.lastPruneDay === today) return 0;
     const removed = this.prune(retentionDays);
@@ -1485,6 +1517,8 @@ export class MemoryStore {
 
   /** 外部导入先落隔离区，不进入检索/提示词；批准后才合并。 */
   stageImport(bundle: unknown): { staged: number; invalid: number; bundleId?: string; error?: string } {
+    if (this.loadError) return { staged: 0, invalid: 0, error: this.loadError };
+    this.assertWritable();
     const data = bundle as Partial<MemoryBundle>;
     if (!data || typeof data !== 'object') return { staged: 0, invalid: 0, error: '不是 JSON 对象' };
     if (!data.schema || !LEGACY_MEMORY_SCHEMAS.has(String(data.schema))) {
@@ -1554,6 +1588,8 @@ export class MemoryStore {
   }
 
   rejectImport(bundleId: string): boolean {
+    if (this.loadError) return false;
+    this.assertWritable();
     const entry = this.listQuarantine().find((item) => item.bundleId === bundleId);
     if (!entry) return false;
     rmSync(entry.file, { force: true });

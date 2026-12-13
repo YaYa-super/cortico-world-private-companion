@@ -26,6 +26,11 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}, option
   };
   const makeWorld = () => create(ctx as never) as unknown as {
     state: CompanionState;
+    together: { open(url: string): Promise<unknown>; status(): Promise<unknown> };
+    togetherOpen(input: string): Promise<unknown>;
+    captureTogetherObservation(): Promise<void>;
+    toolBiliTogetherClose(): Promise<string>;
+    stopTogetherObserver(): void;
     bili: BiliReadClient;
     biliWatch: BiliWatchLedger;
     memoryStore: { close(): void };
@@ -548,4 +553,114 @@ test('打开无字幕时看视频后，候选不因没有字幕而被筛掉', as
   const check = t.mock.method(w.bili, 'hasSubtitleTrack', async () => false);
   assert.match((await invite(NOW))!.text, /怎样烤面包/);
   assert.equal(check.mock.callCount(), 0);
+});
+
+for (const exit of ['工具关闭', '手动关窗', '播放结束']) {
+  test('一起看' + exit + '后恢复闲时活动，暂停期间仍保留陪看', async t => {
+    const { w, invite } = fixture(t);
+    t.after(() => w.stopTogetherObserver());
+    const status = { open: true, paused: true, ended: false, url: '/video/' + OLD.bvid };
+    t.mock.method(w.together, 'open', async () => ({}));
+    t.mock.method(w.together, 'status', async () => status);
+    await w.togetherOpen(OLD.bvid);
+    await w.captureTogetherObservation();
+    assert.equal(await invite(NOW), undefined);
+    if (exit === '工具关闭') await w.toolBiliTogetherClose();
+    else {
+      status.open = exit !== '手动关窗';
+      status.ended = exit === '播放结束';
+      await w.captureTogetherObservation();
+    }
+    assert.ok(await invite(NOW));
+  });
+}
+
+const short = { ...NEW, bvid: 'BV14rs16uEbR', title: '番外', duration: 27 };
+async function withInterest(t: TestContext) {
+  const f = fixture(t, { biliSelfWatchMinMinutes: 1, biliMaxVideoMinutes: 10 });
+  writeFileSync(join(f.dataDir, 'private-companion', 'idle-activities.json'), JSON.stringify({
+    watchInterest: { watchId: 'last', at: NOW.toISOString(), title: OLD.title, text: '补番外' },
+  }));
+  const offer = await f.invite(NOW);
+  assert.ok(offer);
+  assert.match(offer.text, /补番外/);
+  return { ...f, offer };
+}
+
+test('只有明确续接才能直接观看候选外的短片，观看后收起念头', async t => {
+  const { w, offer, decide, events, dataDir } = await withInterest(t);
+  const args = { action: 'discover', bvid: short.bvid, mode: 'text' };
+  assert.match(await decide(offer, args), /不在所选类别/);
+  t.mock.method(w.bili, 'info', async () => ({ ...short, aid: 1, cid: 1, pages: [], stat: {} }));
+  assert.match(await decide(offer, { ...args, continue_interest: true }), /已看完/);
+  assert.equal(events[0].meta?.bvid, short.bvid);
+  assert.equal(JSON.parse(readFileSync(join(dataDir, 'private-companion', 'idle-activities.json'), 'utf8')).watchInterests.length, 0);
+});
+
+test('续接搜索可找短片，未找到时记日志', async t => {
+  const { w, offer, decide, dataDir } = await withInterest(t);
+  t.mock.method(w.bili, 'search', async (q: string) => q === '番外' ? [{ ...short, duration: '00:27' }] : []);
+  const args = { action: 'find_new', query: '番外' };
+  assert.doesNotMatch(await decide(offer, args), /BV14rs16uEbR/);
+  assert.match(await decide(offer, { ...args, continue_interest: true }), /BV14rs16uEbR/);
+  await decide(offer, { ...args, query: '不存在', continue_interest: true });
+  assert.match(readFileSync(join(dataDir, 'private-companion', 'mind.jsonl'), 'utf8'), /续接.*没有/);
+});
+
+test('续接仍遵守最长时长，记录原因并保留念头', async t => {
+  const { w, offer, decide, dataDir, events } = await withInterest(t);
+  t.mock.method(w.bili, 'info', async () => ({ ...short, duration: 601 }));
+  const result = await decide(offer, { action: 'discover', bvid: short.bvid, mode: 'text', continue_interest: true });
+  assert.match(result, /超过/);
+  assert.match(readFileSync(join(dataDir, 'private-companion', 'mind.jsonl'), 'utf8'), /续接.*超过/);
+  assert.equal(events.length, 0);
+  assert.equal(JSON.parse(readFileSync(join(dataDir, 'private-companion', 'idle-activities.json'), 'utf8')).watchInterests[0].watchId, 'last');
+});
+
+test('续接搜索区分网络失败和无字幕，并且不写入异常原文', async t => {
+  const { w, offer, decide, dataDir } = await withInterest(t);
+  const args = { action: 'find_new', query: '番外', continue_interest: true };
+  const search = t.mock.method(w.bili, 'search', async () => [{ ...short, duration: '00:27' }]);
+  search.mock.mockImplementationOnce(async () => { throw new Error('private-url'); });
+  assert.match(await decide(offer, args), /搜索失败/);
+  t.mock.method(w.bili, 'hasSubtitleTrack', async () => false);
+  assert.match(await decide(offer, args), /字幕/);
+  const log = readFileSync(join(dataDir, 'private-companion', 'mind.jsonl'), 'utf8');
+  assert.match(log, /搜索失败/);
+  assert.doesNotMatch(log, /private-url/);
+});
+
+test('保留旧版念头和新念头，明确按本次编号选片，仅收起完成的一条', async t => {
+  const { w, events, offer, decide, invite } = await withInterest(t);
+  await decide(offer, { action: 'discover', bvid: NEW.bvid, mode: 'text' });
+  const review = w.tools().find(tool => tool.name === 'bili_watch_review')!;
+  await review.handler({ watch_id: events[0].meta?.watchId, decision: 'private', next_interest: '面包下集' });
+  const second = (await invite(new Date(+NOW + 86_400_000)))!;
+  assert.match(second.text, /面包下集/);
+  assert.match(second.text, /补番外/);
+  const args = { action: 'rewatch', bvid: OLD.bvid, mode: 'text', continue_interest: true };
+  assert.match(await decide(second, args), /interest_index/);
+  assert.match(await decide(second, { ...args, interest_index: 3 }), /interest_index/);
+  assert.match(await decide(second, { ...args, interest_index: 2 }), /已看完/);
+  const third = (await invite(new Date(+NOW + 2 * 86_400_000)))!;
+  assert.match(third.text, /面包下集/);
+  assert.doesNotMatch(third.text, /补番外/);
+  assert.match(await decide(third, { action: 'drop_interest', interest_index: 1 }), /放下/);
+  assert.doesNotMatch((await invite(new Date(+NOW + 3 * 86_400_000)))!.text, /面包下集/);
+});
+
+test('兴趣最多五条，去重并逐条过期，过时编号不能误删替换后的想法', async t => {
+  const { dataDir, invite, decide } = fixture(t);
+  const path = join(dataDir, 'private-companion', 'idle-activities.json');
+  const make = (n: number, hours: number) => ({
+    watchId: 'item-' + hours, title: OLD.title, at: new Date(+NOW - hours * 3600000).toISOString(), text: '想法' + n,
+  });
+  const watchInterests = [make(9, 170), make(6, 6), make(5, 5), make(4, 4), make(3, 3), make(2, 2), make(1, 1), make(1, 0)];
+  writeFileSync(path, JSON.stringify({ watchInterests }));
+  const offer = (await invite(NOW))!;
+  assert.deepEqual(offer.text.match(/想法\d/g), ['想法1', '想法2', '想法3', '想法4', '想法5']);
+  writeFileSync(path, JSON.stringify({ watchInterests: [make(8, 7), make(2, 2)] }));
+  assert.match(await decide(offer, { action: 'drop_interest', interest_index: 1 }), /已更新/);
+  const next = (await invite(new Date(+NOW + 163 * 3600000)))!;
+  assert.deepEqual(next.text.match(/想法\d/g), ['想法2']);
 });

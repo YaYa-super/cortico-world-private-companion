@@ -3,7 +3,7 @@
  *
  * 去重规则对齐 issue-2026-11-09：
  *  - 同 bvid 直接算看过；
- *  - 标题去标点/空白后 key 相同算同内容；
+ *  - 不同 BV 独立，仅在缺少 BV 时才用标题匹配；
  *  - 标题字符 bigram Jaccard ≥ 0.8 算重投。
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -82,8 +82,7 @@ export class BiliWatchLedger {
     const bvid = input.bvid?.trim();
     if (bvid) {
       if (this.legacyBvids.has(bvid)) return { at: '', bvid, title: '历史观看', via: 'self' };
-      const byBvid = this.entries.find((entry) => entry.bvid === bvid);
-      if (byBvid) return byBvid;
+      return this.entries.find((entry) => entry.bvid === bvid) ?? null;
     }
     const title = titleKey(input.title?.trim() || '');
     if (!title) return null;

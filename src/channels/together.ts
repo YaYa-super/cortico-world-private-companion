@@ -22,6 +22,7 @@ export interface TogetherStatus {
   time: number;
   duration: number;
   paused: boolean;
+  ended?: boolean;
   scene?: string;
   rate?: number;
 }
@@ -293,6 +294,7 @@ export class TogetherBrowser {
           title: document.title,
           time: video ? Number(video.currentTime) || 0 : 0,
           duration: video ? Number(video.duration) || 0 : 0,
+          ended: video?.ended,
           paused: video ? Boolean(video.paused) : true,
           scene: track ? video?.cooScene : undefined,
           rate: video?.playbackRate,
@@ -304,7 +306,7 @@ export class TogetherBrowser {
         title: String(value.title || ''),
         time: Number(value.time || 0),
         duration: Number(value.duration || 0),
-        paused: value.paused !== false,
+        paused: value.paused !== false, ended: value.ended === true,
         scene: value.scene, rate: value.rate,
       };
     } catch {

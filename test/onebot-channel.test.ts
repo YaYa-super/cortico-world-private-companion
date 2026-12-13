@@ -71,3 +71,35 @@ test('OneBot 接收策略按会话过滤', () => {
   assert.equal(channel.accepts({ messageType: 'group', userId: '42', groupId: '123' } as never), true);
   assert.equal(channel.accepts({ messageType: 'group', userId: '42', groupId: '456' } as never), false);
 });
+
+test('握手时关闭会结束启动等待，旧连接回调不能改写停用状态', async t => {
+  const { createServer } = await import('node:net');
+  const server = createServer(socket => socket.end());
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const c = new OneBotChannel({ dataDir: dirs().dataDir });
+  c.saveConfig({ enabled: true, wsUrl: 'ws://127.0.0.1:' + addr.port });
+  const starting = c.start();
+  await c.stop();
+  const { setTimeout: delay } = await import('node:timers/promises');
+  assert.equal(await Promise.race([starting.then(() => true), delay(500, false)]), true);
+  await delay(30);
+  assert.equal(c.status().state, 'disabled');
+});
+
+test('重连与停用相遇时，最后一次停用生效', async t => {
+  const { createServer } = await import('node:net');
+  const server = createServer(socket => socket.end());
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const c = new OneBotChannel({ dataDir: dirs().dataDir });
+  t.after(async () => { await c.stop(); server.close(); });
+  c.saveConfig({ enabled: true, wsUrl: 'ws://127.0.0.1:' + addr.port });
+  const restarting = c.restart();
+  await c.stop();
+  await restarting;
+  assert.equal(c.status().state, 'disabled');
+});

@@ -50,6 +50,7 @@ export interface OneBotMessage {
   groupId: string;
   nickname: string;
   messageId: string;
+  mentions: string[];
   text: string;
   images: string[];
   imageFiles: string[];
@@ -62,9 +63,17 @@ export interface OneBotMessage {
   quote: string;
 }
 
-function textOfSegments(raw: unknown): { text: string; images: string[]; files: string[]; voices: string[]; replyTo: string } {
-  if (typeof raw === 'string') return { text: raw.trim(), images: [], files: [], voices: [], replyTo: '' };
-  if (!Array.isArray(raw)) return { text: '', images: [], files: [], voices: [], replyTo: '' };
+function textOfSegments(raw: unknown): { mentions: string[]; text: string; images: string[]; files: string[]; voices: string[]; replyTo: string } {
+  const mentions: string[] = [];
+  if (typeof raw === 'string') {
+    // OneBot 字符串格式只识别 CQ 段，普通文本里的 @号码 不唤醒。
+    for (const match of raw.matchAll(/\[CQ:at,([^\]]+)\]/g)) {
+      const id = match[1].split(',').find(part => /^qq=\d+$/.test(part));
+      if (id) mentions.push(id.slice(3));
+    }
+    return { mentions, text: raw.trim(), images: [], files: [], voices: [], replyTo: '' };
+  }
+  if (!Array.isArray(raw)) return { mentions, text: '', images: [], files: [], voices: [], replyTo: '' };
   const parts: string[] = [];
   const images: string[] = [];
   const files: string[] = [];
@@ -94,13 +103,14 @@ function textOfSegments(raw: unknown): { text: string; images: string[]; files: 
       replyTo = asString(data.id);
       parts.push('[引用]');
     } else if (segment.type === 'at') {
-      const qq = asString(data.qq);
+      const qq = String(data.qq ?? '');
+      if (/^\d+$/.test(qq)) mentions.push(qq);
       if (qq) parts.push(`@${qq}`);
     } else if (segment.type === 'face') {
       parts.push('[表情]');
     }
   }
-  return { text: parts.join(' ').trim(), images, files, voices, replyTo };
+  return { mentions, text: parts.join(' ').trim(), images, files, voices, replyTo };
 }
 
 export function parseMessagePayload(payload: Record<string, unknown>): OneBotMessage {
@@ -113,6 +123,7 @@ export function parseMessagePayload(payload: Record<string, unknown>): OneBotMes
     groupId: String(payload.group_id ?? ''),
     nickname: asString(sender.card) || asString(sender.nickname) || String(payload.user_id ?? ''),
     messageId: String(payload.message_id ?? ''),
+    mentions: parsed.mentions,
     text: parsed.text,
     images: parsed.images,
     imageFiles: [],
@@ -153,6 +164,7 @@ export class OneBotChannel {
   private readonly media: ChannelMediaStore;
   private config: OneBotChannelConfig = { ...DEFAULT_CONFIG };
   private socket: WebSocket | null = null;
+  private finishConnect?: () => void;
   private stopped = true;
   private events: OneBotEvent[] = [];
   private messages: OneBotMessage[] = [];
@@ -356,10 +368,7 @@ export class OneBotChannel {
     this.stopped = false;
     this.loadConfig();
     if (force) this.config.enabled = true;
-    if (!this.config.enabled) {
-      this.state = 'disabled';
-      return;
-    }
+    if (!this.config.enabled) return this.stop();
     await this.connect();
   }
 
@@ -368,17 +377,23 @@ export class OneBotChannel {
     this.clearReconnect();
     this.state = 'disabled';
     this.rejectPending(new Error('通道已停止'));
+    this.disconnect();
+  }
+
+  private disconnect(): void {
     const socket = this.socket;
     this.socket = null;
+    this.finishConnect?.();
+    this.statusExtra.connectedAt = null;
+    this.statusExtra.selfId = '';
     if (socket) {
       try { socket.close(); } catch { /* ignore */ }
     }
   }
 
   async restart(): Promise<void> {
-    await this.stop();
-    this.stopped = false;
-    await this.start();
+    // connect 在创建新连接前同步释放旧连接，避免 await 后反过来覆盖后到的 stop。
+    return this.start();
   }
 
   /** 等登录信息/首个事件出现一小会儿，让面板第一次快照不是空的。 */
@@ -408,6 +423,7 @@ export class OneBotChannel {
 
   private connect(): Promise<void> {
     this.clearReconnect();
+    this.disconnect();
     this.rejectPending(new Error('正在重连'));
     return new Promise((resolve) => {
       this.state = 'connecting';
@@ -431,8 +447,15 @@ export class OneBotChannel {
           try { socket.close(); } catch { /* ignore */ }
         }
       }, 8_000);
-      socket.on('open', () => {
+      const finish = () => {
         clearTimeout(openTimer);
+        if (this.finishConnect === finish) this.finishConnect = undefined;
+        resolve();
+      };
+      this.finishConnect = finish;
+      socket.on('open', () => {
+        finish();
+        if (this.socket !== socket) return;
         this.state = 'online';
         this.statusExtra.selfId = '';
         this.statusExtra.appName = '';
@@ -441,21 +464,21 @@ export class OneBotChannel {
         this.reconnectCount = 0;
         void this.call('get_login_info').then((result) => {
           const data = result && typeof result === 'object' ? (result as Record<string, unknown>).data as Record<string, unknown> | undefined : undefined;
-          if (data) {
+          if (data && this.socket === socket) {
             this.statusExtra.selfId = String(data.user_id ?? '');
             if (!this.statusExtra.appName) this.statusExtra.appName = asString(data.nickname);
           }
         }).catch(() => {});
         void this.call('get_version_info').then((result) => {
           const data = result && typeof result === 'object' ? (result as Record<string, unknown>).data as Record<string, unknown> | undefined : undefined;
-          if (data) {
+          if (data && this.socket === socket) {
             this.statusExtra.appName = asString(data.app_name, this.statusExtra.appName);
             this.statusExtra.appVersion = asString(data.app_version);
           }
         }).catch(() => {});
-        resolve();
       });
       socket.on('message', async (raw) => {
+        if (this.socket !== socket) return;
         let payload: Record<string, unknown>;
         try { payload = JSON.parse(raw.toString()) as Record<string, unknown>; } catch { return; }
         if (typeof payload.echo === 'string') {
@@ -480,33 +503,33 @@ export class OneBotChannel {
           const message = parseMessagePayload(payload);
           if (!this.accepts(message)) return;
           if (message.replyTo) message.quote = await this.quoteFor(message.replyTo);
+          if (this.socket !== socket) return;
           this.messages.push(message);
           if (this.messages.length > 100) this.messages = this.messages.slice(-100);
           this.pushEvent({ at: this.lastEventAt, type, detail: this.describeEvent(payload, message) });
           await Promise.all([this.captureImages(message), this.captureAttachments(message)]);
+          if (this.socket !== socket) return;
           try { await this.onMessage?.(message); } catch { /* 回调失败不影响连接 */ }
           return;
         }
         this.pushEvent({ at: this.lastEventAt, type, detail: this.describeEvent(payload) });
       });
       socket.on('error', (error) => {
-        clearTimeout(openTimer);
+        if (this.socket !== socket) return;
         this.state = 'error';
         this.statusExtra.lastError = error instanceof Error ? error.message : String(error);
       });
       socket.on('close', () => {
-        clearTimeout(openTimer);
+        finish();
         if (this.socket !== socket) return;
         this.socket = null;
         this.rejectPending(new Error('连接已关闭'));
         if (this.stopped || !this.config.enabled) {
           this.state = 'disabled';
-          resolve();
           return;
         }
         this.state = 'offline';
         this.scheduleReconnect();
-        resolve();
       });
     });
   }

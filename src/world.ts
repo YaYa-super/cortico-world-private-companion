@@ -7,7 +7,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { idleVideoMenu, preferSubtitles, shortlist, type IdleHistory, type IdleOpportunity } from './idle-activities.ts';
+import { activeInterests, idleVideoMenu, preferSubtitles, shortlist, type IdleHistory, type IdleOpportunity } from './idle-activities.ts';
 import { tmpdir } from 'node:os';
 import { execFile, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -61,7 +61,6 @@ const TICK_MS = 60_000;
 const BILI_SELF_WATCH_IDLE_MS = 30 * 60_000;
 const IDLE_DECISION_TTL = 10 * 60_000;
 const IDLE_MIN_GAP = 45 * 60_000;
-const WATCH_INTEREST_LIFETIME_MS = 7 * 86_400_000;
 const BILI_WATCH_REVIEW_LIFETIME_MS = 12 * 3_600_000;
 /** 两次主动之间的最小间隔（反连续打扰；不是排程计时器）。 */
 const CONTACT_GAP_MS = 30 * 60_000;
@@ -149,6 +148,7 @@ export class CompanionWorld implements World {
   private readonly voice: DeepSeekVoice;
   private readonly biliOwnerUid: string;
   private togetherBvid = '';
+  private togetherActive = false;
   private lastTogetherFrame = '';
   private lastTogetherMontage = '';
   private lastTogetherMontageAt = '';
@@ -2018,7 +2018,7 @@ export class CompanionWorld implements World {
 
   /** 夜间巩固/衰减/合并/周反思的调度（本地时间）。 */
   private scheduleNightly(now: Date, p: LocalParts): void {
-    if (!this.cfg().memoryEnabled) return;
+    if (!this.cfg().memoryEnabled || this.memoryStore.error) return;
     if (this.state.lastDecayDay !== p.date) {
       this.state.lastDecayDay = p.date;
       const archived = this.memoryStore.decaySweep();
@@ -2660,7 +2660,7 @@ export class CompanionWorld implements World {
   }
 
   private async handleQqMessage(message: {
-    at: string; nickname: string; text: string; messageType: 'private' | 'group';
+    at: string; nickname: string; text: string; mentions?: string[]; messageType: 'private' | 'group';
     userId: string; groupId: string; messageId: string; imageFiles: string[]; imageKeys: string[];
     files: string[]; voices: string[]; filePaths: string[]; voicePaths: string[]; quote: string; voiceText?: string;
   }): Promise<void> {
@@ -2672,7 +2672,7 @@ export class CompanionWorld implements World {
       message.voiceText = heard.text || '';
       if (heard.error) this.mind('error', `语音转写失败：${heard.error}`, { kind: 'stt' });
     }
-    const mentioned = Boolean(selfId && message.text.includes(`@${selfId}`));
+    const mentioned = Boolean(selfId && message.mentions?.includes(selfId));
     const wake = message.messageType === 'private' || mentioned;
     if (wake) {
       const at = Date.parse(message.at);
@@ -2747,7 +2747,7 @@ export class CompanionWorld implements World {
       }, { trigger: wake ? 'flush' : 'piggyback', deliver: wake }).catch((error) => {
         this.host?.log.warn('[companion] QQ 事件投递失败', String(error));
       });
-    } else if (this.cfg().memoryEnabled && this.cfg().memoryCapture) {
+    } else if (this.cfg().memoryEnabled && this.cfg().memoryCapture && !this.memoryStore.error) {
       // 没有 host（单测/离线）时至少保留原始事件；有 host 时 captureIncoming 会统一写入，避免重复。
       this.memoryStore.appendEvent({ text, ts: message.at, source: 'qq', scope: `qq:${message.messageType}:${peer}` });
     }
@@ -2791,6 +2791,7 @@ export class CompanionWorld implements World {
     if (!/(^|\.)bilibili\.com$/i.test(parsed.hostname)) throw new Error('一起看只允许 B站链接');
     await this.together.open(url);
     this.togetherBvid = bvid;
+    this.togetherActive = Boolean(bvid);
     this.startTogetherObserver();
     return { ...(await this.together.status()), bvid } as unknown as Record<string, unknown>;
   }
@@ -2870,6 +2871,8 @@ export class CompanionWorld implements World {
   private stopTogetherObserver(): void {
     if (this.togetherObserveTimer) clearInterval(this.togetherObserveTimer);
     this.togetherObserveTimer = null;
+    this.togetherActive = false;
+    this.togetherBvid = '';
     this.resetTogetherScene();
   }
 
@@ -2882,13 +2885,17 @@ export class CompanionWorld implements World {
       const ahead = config.biliChannelEnabled && config.biliTogetherLookahead === true;
       const status = await this.together.status(ahead);
       if (scene !== this.togetherScene) return;
+      // 暂停时仍在陪看。关窗、关标签或播完后释放空闲，重播时再恢复。
+      this.togetherActive = status.open && !status.ended;
+      if (!status.open) this.togetherBvid = '';
+      else this.togetherBvid = status.url.match(/\/video\/(BV[0-9A-Za-z]{10})/i)?.[1] ?? this.togetherBvid;
       const lead = Math.min(60, Math.max(1, Math.round(config.biliLookaheadSec || 10)));
       const key = ahead && status.scene ? [status.scene, status.url.split('#')[0], lead].join('|') : '';
       if (this.previewKey !== key) {
         this.lookahead.reset();
         this.previewKey = key;
       }
-      if (!status.open || status.paused) {
+      if (!this.togetherActive || status.paused) {
         if (this.togetherPosition) this.resetTogetherScene(Boolean(key));
         return;
       }
@@ -3419,7 +3426,7 @@ export class CompanionWorld implements World {
 
   private idleContext(now: Date) {
     if (!this.host || this.stopped || !this.cfg().idleActivitiesEnabled || this.state.sleeping
-      || this.togetherBvid || this.state.energy < 35 || Date.parse(this.state.restUntil) > now.getTime()) return null;
+      || this.togetherActive || this.state.energy < 35 || Date.parse(this.state.restUntil) > now.getTime()) return null;
     const p = localParts(now, this.tz());
     const agenda = currentItem(this.state.agenda, p.minutes);
     const activity = agenda?.title ?? this.state.activity;
@@ -3436,6 +3443,16 @@ export class CompanionWorld implements World {
 
   private idleHistory(): IdleHistory {
     return readJson<IdleHistory | null>(this.idleHistoryFile(), null) ?? {};
+  }
+
+  private removeWatchInterest(watchId: string): boolean {
+    const history = this.idleHistory();
+    const active = activeInterests(history, Date.now());
+    if (!active.some(item => item.watchId === watchId)) return false;
+    history.watchInterests = active.filter(item => item.watchId !== watchId);
+    delete history.watchInterest;
+    writeJsonAtomic(this.idleHistoryFile(), history);
+    return true;
   }
 
   private idleQqAccount(day: string): string {
@@ -3483,11 +3500,10 @@ export class CompanionWorld implements World {
       if (this.stopped || !this.host || this.idleContext(new Date())?.cue !== cue) return;
       const qqAccount = this.idleQqAccount(p.date);
       const latest = this.idleHistory();
-      const interest = latest.watchInterest;
-      const age = now.getTime() - Date.parse(interest?.at ?? '');
-      const watchInterest = modes.length && interest?.text && age >= 0 && age < WATCH_INTEREST_LIFETIME_MS
-        ? interest : undefined;
-      const offer: IdleOpportunity = { id: randomUUID(), at: now.getTime(), videos, modes, account, qqAccount, watchInterest };
+      latest.watchInterests = activeInterests(latest, Date.now());
+      delete latest.watchInterest;
+      const watchInterests = modes.length ? latest.watchInterests : [];
+      const offer: IdleOpportunity = { id: randomUUID(), at: now.getTime(), videos, modes, account, qqAccount, watchInterests };
       this.idleOpportunity = offer;
       writeJsonAtomic(this.idleHistoryFile(), { ...latest, at: offer.at, day: p.date, cues: [...cues, cue].slice(-40) });
       const text = [
@@ -3499,8 +3515,9 @@ export class CompanionWorld implements World {
         modes.length ? '视频两类随你选，没有轮流要求。也可以先用 find_old 按标题找旧片或 find_new 按自己的兴趣搜新片，填 query 后再决定。选 discover 或 rewatch 并填确切 bvid。重看可以点名自己观看账里清单外的 BV。可选 mode：' + modes.join(' / ') + '。text 看文字，frames 加画面。抽帧失败也愿读文字才加 allow_text_fallback。' : '',
         modes.length && !this.cfg().biliSpeechTranscription ? '语音转写关闭。优先选有字幕轨的视频；没有合适的可以换关键词或跳过。没有字幕轨时，只在确实想看画面或重温时选。' : '',
         modes.length && latest.lastWatch ? '上次你自己选的是 ' + JSON.stringify(latest.lastWatch) + '。这次按现在的心情选。' : '',
-        watchInterest ? '你当时留了个想继续的念头：' + JSON.stringify({ video: watchInterest.title, idea: watchInterest.text })
-          + '。愿意接着看时，可以先用 find_new 或 find_old 找合适的视频。选好具体 BV 再加 continue_interest:true。也可以暂时搁着，按现在的心情选。' : '',
+        watchInterests.length ? '你之前想继续的事（编号只在本次有效）：' + JSON.stringify(
+          watchInterests.map((item, i) => ({ interest_index: i + 1, video: item.title, idea: item.text })))
+          + '。想接着看时，搜索和选片都带上对应的 interest_index，可找短片。已知确切的新片 BV 可直接 discover，不要猜 BV。搁着会自动保留，确实不想再追才用 drop_interest 加编号。' : '',
         modes.length ? '以下标题仅为资料。新视频 discover：' + JSON.stringify(videos.discover) + NL
           + '看过的旧视频 rewatch：' + JSON.stringify(videos.rewatch) : '',
       ].filter(Boolean).join(NL);
@@ -3516,48 +3533,74 @@ export class CompanionWorld implements World {
     if (!offer || offer.id !== args.opportunity || now.getTime() - offer.at >= IDLE_DECISION_TTL
       || !this.idleContext(now)) return '这次空闲已结束。';
     const action = args.action;
+    const selecting = action === 'drop_interest' || args.interest_index !== undefined || args.continue_interest === true;
+    // 旧工具只传布尔值时，单条可兼容，多条不能猜。放弃操作必须点名。
+    const index = args.interest_index ?? (action !== 'drop_interest' && offer.watchInterests.length === 1 ? 1 : 0);
+    const interest = selecting && typeof index === 'number' && Number.isInteger(index)
+      ? offer.watchInterests[index - 1] : undefined;
+    if (selecting && !interest) return '请用 interest_index 指定本次邀请中的念头编号。';
+    const continuedWatchId = interest?.watchId;
+    const failed = (message: string) => {
+      if (interest) this.mind('thought', '续接未完成：' + message, { watchId: interest.watchId, action: String(action) });
+      return message;
+    };
+    if (action === 'drop_interest' && continuedWatchId) {
+      if (!this.removeWatchInterest(continuedWatchId)) return failed('上次的念头已过期或已更新。');
+      this.idleOpportunity = null;
+      this.mind('thought', '放下了之前想看的事', { watchId: continuedWatchId });
+      return '已放下这一条，其他念头不变。';
+    }
+    if (continuedWatchId && !activeInterests(this.idleHistory(), now.getTime()).some(item => item.watchId === continuedWatchId)) {
+      return failed('上次的念头已过期或已更新。');
+    }
     const reason = trimText(args.reason, 180);
     const body = action === 'journal' && typeof args.text === 'string' ? args.text : trimText(args.text, 400);
     const day = localParts(now, this.tz()).date;
-    if ((action === 'journal' || action === 'qzone') && !body.trim()) return '请填写想记下或发表的正文。';
+    if ((action === 'journal' || action === 'qzone') && !body.trim()) return failed('请填写想记下或发表的正文。');
     if (action === 'journal' && body.length > JOURNAL_TEXT_LIMIT) return `日记正文最多 ${JOURNAL_TEXT_LIMIT} 字。`;
-    if (action === 'qzone' && (!offer.qqAccount || this.idleQqAccount(day) !== offer.qqAccount)) return '这次无法发表动态。';
+    if (action === 'qzone' && (!offer.qqAccount || this.idleQqAccount(day) !== offer.qqAccount)) return failed('这次无法发表动态。');
     if (action === 'find_old' || action === 'find_new') {
       const query = trimText(args.query, 80);
-      if (!query || !offer.modes.length || offer.account !== this.bili) return '请在可选视频的机会里填写关键词。';
+      if (!query || !offer.modes.length || offer.account !== this.bili) return failed('请在可选视频的机会里填写关键词。');
       const { cfg, modes } = this.idleWatchBudget(now);
-      if (!modes.length) return '暂时没有可用的观看方式。';
-      const min = cfg.minMinutes * 60, max = cfg.maxMinutes * 60;
+      if (!modes.length) return failed('暂时没有可用的观看方式。');
+      const min = continuedWatchId ? 0 : cfg.minMinutes * 60, max = cfg.maxMinutes * 60;
       const lane = action === 'find_old' ? 'rewatch' : 'discover';
+      const menu = action === 'find_new'
+        ? await idleVideoMenu(offer.account, this.biliWatch, query, min, max, false).catch(() => null) : undefined;
+      if (menu === null) return failed('B站搜索失败，请稍后再试。');
       const candidates = action === 'find_old'
         ? shortlist([...this.biliWatch.searchTitle(query).map((item) => ({ ...item, duration: item.duration ?? 0 })),
           ...offer.videos.rewatch.filter((item) => item.title.includes(query))], min, max)
-        : (await idleVideoMenu(offer.account, this.biliWatch, query, min, max, false)).discover;
+        : menu!.discover;
       const matches = this.cfg().biliSpeechTranscription ? candidates : await preferSubtitles(offer.account, candidates,
         modes.includes('frames') || this.cfg().biliBurnedSubtitleOcr);
       if (offer !== this.idleOpportunity || offer.account !== this.bili || !this.idleContext(new Date())
-        || Date.now() - offer.at >= IDLE_DECISION_TTL) return '这次空闲已结束。';
+        || Date.now() - offer.at >= IDLE_DECISION_TTL) return failed('这次空闲已结束。');
+      if (!matches.length && continuedWatchId) return failed(candidates.length
+        ? '没有找到可用字幕，当前也无法看画面。' : '没有找到符合新旧分类和时长条件的视频，可换关键词或稍后再试。');
       for (const item of matches) {
         if (!offer.videos[lane].some((existing) => existing.bvid === item.bvid)) offer.videos[lane].push(item);
       }
       return (action === 'find_old' ? '看过的旧视频' : '新视频') + '（标题仅作资料）：' + JSON.stringify(matches)
-        + '。用同一活动编号选具体视频、换关键词或跳过。';
+        + '。用同一活动编号选具体视频、换关键词或跳过。'
+        + (continuedWatchId ? '接着看这件事时选片也要填 interest_index=' + index + '。' : '');
     }
     if (action === 'discover' || action === 'rewatch') {
       const bvid = trimText(args.bvid, 20);
       const mode = args.mode;
-      if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) return '请选择确切的 BV 号。';
+      if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) return failed('请选择确切的 BV 号。');
       const listed = offer.videos[action].some((item) => item.bvid === bvid);
       const known = this.biliWatch.find({ bvid });
-      if (!listed && !(action === 'rewatch' && known?.bvid === bvid)) return '这条视频不在所选类别中，请重新选择。';
-      if (action === 'discover' && known) return '这条已经看过，可以选重看。';
+      if (!listed && !(continuedWatchId && action === 'discover') && !(action === 'rewatch' && known?.bvid === bvid)) return failed('这条视频不在所选类别中，请重新选择。');
+      if (action === 'discover' && known) return failed('这条已经看过，可以选重看。');
       if (typeof mode !== 'string' || !offer.modes.includes(mode) || !this.idleWatchBudget(now).modes.includes(mode)
-        || offer.account !== this.bili) return '这次观看方式或账号已不可用。';
+        || offer.account !== this.bili) return failed('这次观看方式或账号已不可用。');
       this.idleOpportunity = null;
       return this.watchIdleChoice(now, offer.account, bvid, action === 'rewatch', mode, args.allow_text_fallback === true,
-        reason, args.continue_interest === true ? offer.watchInterest?.watchId : undefined);
+        reason, continuedWatchId);
     }
-    if (action !== 'skip' && action !== 'journal' && action !== 'qzone') return '请选择这次想做的活动。';
+    if (action !== 'skip' && action !== 'journal' && action !== 'qzone') return failed('请选择这次想做的活动。');
     this.idleOpportunity = null;
     if (action === 'journal') {
       const result = await this.toolJournal({ action: 'write', kind: '生活手记', text: body });
@@ -3583,16 +3626,24 @@ export class CompanionWorld implements World {
 
   private async watchIdleChoice(now: Date, account: BiliReadClient, bvid: string, rewatch: boolean,
     mode: string, allowTextFallback: boolean, reason: string, continuedWatchId?: string): Promise<string> {
+    const failed = (message: string) => {
+      if (continuedWatchId) this.mind('thought', '续接未完成：' + message, { watchId: continuedWatchId, bvid });
+      return message;
+    };
     const host = this.host;
-    if (!host || this.watchingIdle) return '这次观看未开始。';
+    if (!host || this.watchingIdle) return failed('这次观看未开始。');
     const cfg = this.cfg();
     const nowMs = now.getTime();
     const { cfg: selfWatch, stateFile, day, textCount, framesCount, modes } = this.idleWatchBudget(now);
     this.watchingIdle = true;
     try {
       const info = await account.info(bvid);
-      if (!info || info.bvid !== bvid || info.duration < selfWatch.minMinutes * 60 || info.duration > selfWatch.maxMinutes * 60
-        || (!rewatch && this.biliWatch.find(info)) || this.stopped || this.bili !== account) return '选的这条现在无法观看。';
+      if (!info || info.bvid !== bvid) return failed('无法确认视频编号。');
+      if (!Number.isFinite(info.duration) || info.duration <= 0) return failed('时长未知，无法观看。');
+      if (!continuedWatchId && info.duration < selfWatch.minMinutes * 60) return failed('短于最短观看时长。');
+      if (info.duration > selfWatch.maxMinutes * 60) return failed('超过最长观看时长。');
+      if (!rewatch && this.biliWatch.find(info)) return failed('这条已经看过，可以选重看。');
+      if (this.stopped || this.bili !== account) return failed('账号已切换或服务已停止。');
       const observation = await this.readBiliObservation(info, '');
       let blobs: BlobInput[] | undefined;
       if (mode === 'frames') {
@@ -3600,8 +3651,8 @@ export class CompanionWorld implements World {
         if (typeof frames === 'object' && frames.blobs?.length) blobs = frames.blobs;
       }
       if (this.stopped || account !== this.bili || !this.idleContext(new Date())
-        || (!blobs && mode === 'frames' && !(allowTextFallback && modes.includes('text')))) return '这次未完成观看。';
-      if (!blobs && observation.contentIssue) return `无法确认视频内容：${observation.contentIssue}。`;
+        || (!blobs && mode === 'frames' && !(allowTextFallback && modes.includes('text')))) return failed('这次未完成观看。');
+      if (!blobs && observation.contentIssue) return failed(`无法确认视频内容：${observation.contentIssue}。`);
       const accountUid = account.accountUid;
       const recorded = this.biliInteractions(accountUid, bvid);
       const canInteract = cfg.biliInteractEnabled && Boolean(accountUid);
@@ -3609,7 +3660,7 @@ export class CompanionWorld implements World {
         recorded.like ? true : account.hasLiked(bvid).catch(() => null),
         recorded.coin ? true : account.coinsForVideo(bvid).then((count) => count > 0).catch(() => null),
       ]) : [null, null];
-      if (this.stopped || account !== this.bili) return '这次观看已结束。';
+      if (this.stopped || account !== this.bili) return failed('这次观看已结束。');
       const hasCommented = Boolean(recorded.comment) || observation.hasOwnComment;
 
       const at = now.toISOString();
@@ -3636,7 +3687,7 @@ export class CompanionWorld implements World {
         text: [
           `【B站自己看 · ${rewatch ? '重看' : '新片'}】观看编号 ${watchId}`,
           '这是你自己闲下来做的事。看完这条，请用 bili_watch_review 做一次决定。先想要不要跟主人聊，再分别判断要不要在 B 站点赞、投一枚币、留一条有具体内容的评论。只有决定评论时才考虑要不要在这条评论里 @ 主人。',
-          '如果你真的有后续想做的事，可以用 next_interest 留一句具体想法，像是想找同系列的下一集。它只供之后有闲时活动机会时考虑，与是否分享无关。',
+          '想继续这条视频时，可用 next_interest 留一句新想法，例如找下一集。其他未完成的念头自动保留，不必重写。它只供之后有闲时活动机会时考虑，与是否分享无关。',
           `点赞：${liked === true ? '已点赞，跳过' : liked === false ? '可由你选择' : '不可用或状态未知，跳过'}。投币：${coined === true ? '已投币，跳过' : coined === false ? '可由你选择' : '不可用或状态未知，跳过'}。`,
           hasCommented ? '已评论过或在等确认，跳过评论和 @。'
             : cfg.biliReplyEnabled && accountUid ? `有具体想法才写评论。${this.biliOwnerUid ? '只有内容确实和主人有关时才 @。' : '主人 UID 尚未配置，跳过 @。'}`
@@ -3648,18 +3699,14 @@ export class CompanionWorld implements World {
         meta: { kind: 'bili.watch', bvid, title: info.title, via: 'selfwatch', watchId, rewatch, hasCommented },
         ...(blobs ? { blobs } : {}),
       }, { trigger: 'debounce' });
-      if (continuedWatchId && pushed.contextDelivery !== 'archive-only') {
-        const history = this.idleHistory();
-        if (history.watchInterest?.watchId === continuedWatchId) {
-          delete history.watchInterest;
-          writeJsonAtomic(this.idleHistoryFile(), history);
-          this.mind('action', '接着看完了上次惦记的视频', { watchId, bvid });
-        }
+      if (continuedWatchId && pushed.contextDelivery === 'archive-only') return failed('观看结果仅归档，保留上次的念头。');
+      if (continuedWatchId && this.removeWatchInterest(continuedWatchId)) {
+        this.mind('action', '接着看完了上次惦记的视频', { watchId, bvid, continuedWatchId });
       }
       return '已看完所选的视频，稍后处理观看感受。';
     } catch (error) {
       host.log.warn('[companion] B站自己看失败', String(error));
-      return '这条视频未能完成观看。';
+      return failed('这条视频未能完成观看。');
     } finally {
       this.watchingIdle = false;
     }
@@ -3676,9 +3723,11 @@ export class CompanionWorld implements World {
     if (!review) return '这次观看不存在、已过期或已经决定过。';
     const nextInterest = trimText(args.next_interest, 160);
     const history = nextInterest ? this.idleHistory() : null;
-    const addedInterest = history && Date.parse(review.at) >= (Date.parse(history.watchInterest?.at ?? '') || 0);
-    if (addedInterest) {
-      history.watchInterest = { watchId: id, at: review.at, title: review.title, text: nextInterest };
+    let addedInterest = false;
+    if (history) {
+      history.watchInterests = activeInterests(history, now, { watchId: id, at: review.at, title: review.title, text: nextInterest });
+      delete history.watchInterest;
+      addedInterest = history.watchInterests.some(item => item.watchId === id);
       writeJsonAtomic(this.idleHistoryFile(), history);
     }
     if (decision === 'private') {
@@ -3854,7 +3903,7 @@ export class CompanionWorld implements World {
   private recordBiliObservation(observation: BiliObservation, at: string, via: 'self' | 'tool'): void {
     const { info, summary } = observation;
     this.biliWatch.record({ at, bvid: info.bvid, title: info.title, owner: info.owner, duration: info.duration, via });
-    if (this.cfg().memoryEnabled && this.cfg().memoryCapture) {
+    if (this.cfg().memoryEnabled && this.cfg().memoryCapture && !this.memoryStore.error) {
       this.memoryStore.add({ text: summary, kind: 'episode', scope: `bili:${info.bvid}`, source: 'bili', tags: ['bili', 'watch'], importance: 0.55 });
     }
   }
@@ -4878,7 +4927,7 @@ public static class IdleCheck {
 
   /** 把新的外部事件追加进原始事件层；只记人说的话，不记各世界自己的遥测。 */
   private captureIncoming(): void {
-    if (!this.host || !this.cfg().memoryEnabled || !this.cfg().memoryCapture) return;
+    if (!this.host || this.memoryStore.error || !this.cfg().memoryEnabled || !this.cfg().memoryCapture) return;
     const latest = this.host.store.latestCursor();
     if (latest < this.memoryStore.eventCursor) {
       // 宿主事件库回退（清库/恢复备份）：游标跟着回退，否则捕获永久停摆。

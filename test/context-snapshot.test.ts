@@ -128,3 +128,19 @@ test('旧快照撤回成功但新快照投递失败，状态回到旧值也能�
   await sink.maybePush('a', 'A');
   assert.deepEqual(sent, ['A', 'A']);
 });
+
+test('停止期间才返回的快照会撤回，关闭后没有悬挂快照', async () => {
+  let release!: (n: number) => void;
+  const removed: number[] = [];
+  const sink = new SnapshotPusher({
+    push: () => new Promise(resolve => { release = resolve; }),
+    withdraw: async id => { removed.push(id); return true; },
+  });
+  const pending = sink.maybePush('x', 'text');
+  const closing = sink.close();
+  release(9);
+  await closing;
+  assert.deepEqual(removed, [9]);
+  assert.equal(await pending, false);
+  assert.equal(sink.hasPending, false);
+});

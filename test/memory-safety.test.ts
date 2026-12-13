@@ -192,3 +192,92 @@ test('导出按 scope 过滤，默认不含规则', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('同一进程只能有一个写实例，关闭后旧实例不能再写', t => {
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const open = () => new MemoryStore(dir, undefined, { lock: true });
+  const first = open();
+  const other = open();
+  assert.equal(first.error, null);
+  assert.ok(other.error);
+  first.add({ text: '唯一写入者' });
+  assert.throws(() => other.add({ text: '并发覆盖' }));
+  other.close();
+  assert.ok(open().error);
+  first.close();
+  const next = open();
+  assert.equal(next.error, null);
+  assert.throws(() => first.add({ text: '关闭后覆盖' }));
+  first.close();
+  assert.ok(open().error);
+  assert.equal(next.stats().records, 1);
+  next.close();
+});
+
+test('只读保护覆盖事件、游标、裁剪、隔离区与原地修改', t => {
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = new MemoryStore(dir);
+  owner.appendEvent({ text: '历史', ts: '2020-01-01T00:00:00Z', cursor: 1 });
+  const { id } = owner.add({ text: '待办', kind: 'thread' });
+  const bundle = owner.exportBundle({ system: 'test' });
+  const staged = owner.stageImport(bundle);
+  writeFileSync(join(dir, '.lock'), String(process.ppid));
+  const reader = new MemoryStore(dir, undefined, { lock: true });
+  assert.ok(reader.error);
+  const before = JSON.stringify(reader.read(id));
+  const meta = readFileSync(join(dir, 'meta.json'), 'utf8');
+  assert.throws(() => reader.appendEvent({ text: '不应写入', cursor: 2 }));
+  assert.throws(() => { reader.eventCursor = 3; });
+  assert.throws(() => reader.resetCursor(0));
+  assert.throws(() => reader.prune(1));
+  assert.throws(() => reader.updateThread(id, { status: 'done' }));
+  assert.equal(reader.markUsed([id]), 0);
+  assert.equal(reader.maybePrune(1), 0);
+  assert.equal(reader.rejectImport(staged.bundleId!), false);
+  assert.ok(reader.stageImport(bundle).error);
+  assert.equal(JSON.stringify(reader.read(id)), before);
+  assert.equal(readFileSync(join(dir, 'meta.json'), 'utf8'), meta);
+  assert.equal(new MemoryStore(dir).stats().events, 1);
+});
+
+test('旧 PID 锁早于现进程启动，允许恢复；替换锁后旧实例不能写或删新锁', async t => {
+  const { utimesSync } = await import('node:fs');
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, '.lock');
+  writeFileSync(path, String(process.pid));
+  utimesSync(path, 946684800, 946684800);
+  const store = new MemoryStore(dir, undefined, { lock: true });
+  assert.equal(store.error, null);
+  assert.ok((await import('node:fs')).statSync(path).mtimeMs > 946684800000);
+  writeFileSync(path, String(process.ppid));
+  assert.throws(() => store.appendEvent({ text: '过期写入' }));
+  store.close();
+  assert.equal(readFileSync(path, 'utf8'), String(process.ppid));
+});
+
+test('未申请写锁的离线实例也不能覆盖运行中的记忆库', t => {
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const preview = new MemoryStore(dir);
+  const owner = new MemoryStore(dir, undefined, { lock: true });
+  owner.add({ text: '在线实例的记忆' });
+  assert.throws(() => preview.add({ text: '旧预览的写入' }));
+  assert.throws(() => new MemoryStore(dir).appendEvent({ text: '无锁写入' }));
+  owner.close();
+  assert.equal(new MemoryStore(dir).entries()[0].text, '在线实例的记忆');
+});
+
+test('Windows 对照其他进程的启动时间恢复旧版遗留锁', { skip: process.platform !== 'win32' }, async t => {
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, '.lock');
+  writeFileSync(path, String(process.ppid));
+  (await import('node:fs')).utimesSync(path, 946684800, 946684800);
+  const store = new MemoryStore(dir, undefined, { lock: true });
+  assert.equal(store.error, null);
+  assert.equal(readFileSync(path, 'utf8'), String(process.pid));
+  store.close();
+});

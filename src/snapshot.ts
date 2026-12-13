@@ -12,7 +12,7 @@ export class SnapshotPusher {
   private lastSig: string | null = null;
   private generation = 0;
   private pending: number | null = null;
-  private inFlight = false;
+  private inFlight: Promise<boolean> | null = null;
   private closed = false;
   private readonly sink: SnapshotSink;
 
@@ -28,26 +28,28 @@ export class SnapshotPusher {
     if (this.closed) return false;
     if (this.inFlight) return false;
     if (!force && signature === this.lastSig) return false;
-    this.inFlight = true;
+    this.inFlight = this.replace(signature, text);
+    try { return await this.inFlight; }
+    finally { this.inFlight = null; }
+  }
+
+  private async replace(signature: string, text: string): Promise<boolean> {
     const generation = this.generation;
-    try {
-      if (this.pending !== null) {
-        const cur = this.pending;
-        this.pending = null;
-        try {
-          if (await this.sink.withdraw(cur)) this.lastSig = null;
-        } catch {
-          // 已投递或宿主不支持撤回：无需处理
-        }
+    if (this.pending !== null) {
+      const cur = this.pending;
+      this.pending = null;
+      try {
+        if (await this.sink.withdraw(cur)) this.lastSig = null;
+      } catch {
+        // 已投递或宿主不支持撤回：无需处理
       }
-      const cursor = await this.sink.push(text);
-      if (cursor === null) return false;
-      if (generation === this.generation) this.lastSig = signature;
-      this.pending = cursor;
-      return true;
-    } finally {
-      this.inFlight = false;
     }
+    if (this.closed) return false;
+    const cursor = await this.sink.push(text);
+    if (cursor === null) return false;
+    if (generation === this.generation) this.lastSig = signature;
+    this.pending = cursor;
+    return !this.closed;
   }
 
   invalidate(): void {
@@ -58,6 +60,7 @@ export class SnapshotPusher {
   /** 世界停止时撤回尚未投递的 context，避免卸载后旧上下文继续进模型。 */
   async close(): Promise<void> {
     this.closed = true;
+    await this.inFlight?.catch(() => false);
     if (this.pending === null) return;
     const cursor = this.pending;
     this.pending = null;

@@ -260,3 +260,17 @@ test('设置页只读取声明的字段，替换旧的自动配置页', async (t
   assert.equal(cfg.biliSelfWatchEnabled, false);
   assert.equal(cfg.biliSelfWatchTopics, '');
 });
+
+test('QQ 群只响应精确的 OneBot @ 段，排除号码前缀及普通文本', async t => {
+  const { parseMessagePayload } = await import('../src/channels/onebot.ts');
+  const w = world({ qqChannelEnabled: true }) as any;
+  t.after(() => w.memoryStore.close());
+  w.oneBot.status = () => ({ selfId: '123456' });
+  const deliveries: boolean[] = [];
+  w.host = { pushEvent: async (_e: unknown, opts: { deliver: boolean }) => { deliveries.push(opts.deliver); } };
+  for (const message of [
+    [{ type: 'at', data: { qq: '123456789' } }], [{ type: 'text', data: { text: '@123456' } }],
+    [{ type: 'at', data: { qq: '123456' } }], '[CQ:at,qq=123456]', '[CQ:at,qq=123456789]',
+  ]) await w.handleQqMessage(parseMessagePayload({ message_type: 'group', user_id: '222', message }));
+  assert.deepEqual(deliveries, [false, false, true, true, false]);
+});

@@ -2,6 +2,7 @@
  * 工具声明（只给模型看的 schema）。handler 在 world.ts 里按 name 分发。
  * 单独放一个文件，是为了让 describe（扩展自描述）和运行时工具表共用同一份定义，不会漂。
  */
+import { INTEREST_LIMIT } from './idle-activities.ts';
 import type { ToolSpec } from 'cortico/core/types.ts';
 
 const obj = (properties: Record<string, unknown>, required: string[]): Record<string, unknown> => ({
@@ -18,11 +19,12 @@ export const TOOL_SPECS: ToolSpec[] = [
     parameters: obj({
       opportunity: { type: 'string', description: '本次活动编号' },
       query: { type: 'string', description: 'find_old 按标题找旧片，find_new 按兴趣找新片，找到后再选' },
-      action: { type: 'string', enum: ['skip', 'journal', 'qzone', 'discover', 'rewatch', 'find_old', 'find_new'] },
+      action: { type: 'string', enum: ['skip', 'journal', 'qzone', 'discover', 'rewatch', 'find_old', 'find_new', 'drop_interest'] },
       bvid: { type: 'string', description: '想看的那条视频' },
       mode: { type: 'string', enum: ['text', 'frames'] },
       allow_text_fallback: { type: 'boolean', description: '抽帧失败时是否愿意只看文字' },
-      continue_interest: { type: 'boolean', description: '选择新片或重看时，确实在接续本次邀请里的旧念头才设为 true。看完后收起该念头。' },
+      interest_index: { type: 'integer', minimum: 1, maximum: INTEREST_LIMIT, description: '接续哪一条就填邀请中的编号，搜索和选片都填，可选短片或直接填已知新片 BV。放弃才用 drop_interest 加编号，暂缓不用填。' },
+      continue_interest: { type: 'boolean', description: '兼容单条念头。多条时使用 interest_index。' },
       reason: { type: 'string', description: '自己此刻为什么想这样做' },
       text: { type: 'string', description: '生活手记或空间说说的正文' },
     }, ['opportunity', 'action']),

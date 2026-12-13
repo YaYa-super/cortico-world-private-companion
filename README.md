@@ -5,7 +5,7 @@
 > 把 AstrBot 插件 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（中文名同样是「我会永远陪着你」）里
 > **“有自己的生活、会在合适的时候主动开口”** 这套机制，独立实现成 Coopanion 的 World 扩展。
 
-npm：`cortico-world-private-companion` · 当前 `0.12.0`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
+npm：`cortico-world-private-companion` · 当前 `0.12.1`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
 
 ## 致谢与来源
 
@@ -74,7 +74,9 @@ python src/channels/setup-local-asr.py --data-dir "D:/Coopanion/data/home/compan
 
 QQ 和 B站都可以单独关闭；只开记忆也完整可用，打开通道后才多出这层联动。
 
-鱼鱼自己看完 B 站视频后，可以留一句只给下次空闲时参考的想法，例如想找同系列的下一集。七天内遇到新的空闲机会时，鱼鱼可以续上这件事，也可以挑新片、重看旧片或休息。确实接着看并完成观感投递后，这条想法会收起。
+鱼鱼自己看完 B 站视频后，可以留一句下次想做的事，例如找同系列的下一集。最多同时保留 5 条，按各自的观看时间保留 7 天。相同文字合并，超过上限保留最近的 5 条。旧版单条想法自动沿用。闲下来时，鱼鱼可以按编号选一条继续、暂时搁着或明确放下。观看失败、跳过或改看其他片子都不会清除原来的想法。成功接续并投递观感后只收起对应的一条。
+
+续接时可找短片，也可以直接指定确切的新片 BV，仍受最长时长和每日观看额度限制。已知 BV 时按 BV 判断观看记录，避免相似标题误伤不同集。
 
 ## 它做什么 / 不做什么
 
@@ -109,7 +111,7 @@ QQ 和 B站都可以单独关闭；只开记忆也完整可用，打开通道后
 ```powershell
 cd "D:\Coopanion\data\extensions"
 # package.json → dependencies 加：
-#   "cortico-world-private-companion": "^0.12.0"
+#   "cortico-world-private-companion": "^0.12.1"
 node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-frozen-lockfile
 ```
 

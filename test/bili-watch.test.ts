@@ -24,3 +24,12 @@ test('旧 watched / fingerprints 会被导入', () => {
   assert.ok(ledger.find({ bvid: 'BV1Lr4e64E1G' }));
   assert.ok(ledger.find({ title: '666史上最抠门大肥鱼，别人养鱼他养豆包' }));
 });
+
+test('有明确 BV 时不同集与同名投稿均独立，只有标题时仍能匹配重投', () => {
+  const ledger = new BiliWatchLedger(join(mkdtempSync(join(tmpdir(), 'bili-series-')), 'watch.jsonl'));
+  const title = '鲸鲸和主人的日常生活记录特别篇今天又发生了什么有趣的事情第';
+  ledger.record({ at: new Date().toISOString(), bvid: 'BV1Lr4e64E1G', title: title + '1集', via: 'self' });
+  assert.equal(ledger.find({ bvid: 'BV1xx411c7mD', title: title + '2集' }), null);
+  assert.equal(ledger.find({ bvid: 'BV1xx411c7mD', title: title + '1集' }), null);
+  assert.ok(ledger.find({ title: title + '1集' }));
+});
