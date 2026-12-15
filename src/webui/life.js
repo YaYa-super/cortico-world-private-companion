@@ -16,8 +16,7 @@ const CSS = `
 .cp-app *{box-sizing:border-box}
 .cp-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .cp-brand{display:flex;align-items:center;gap:10px}
-.cp-avatar{width:38px;height:38px;border-radius:13px;display:grid;place-items:center;font-size:20px;
-  background:linear-gradient(145deg,#7fa9c9,#4e7f9f);color:#fff;box-shadow:0 6px 16px #427f7730}
+.cp-avatar{width:38px;height:38px;border-radius:13px;flex:none;background:#fff url('../../assets/icon.png') center/cover no-repeat;box-shadow:0 6px 16px #427f7730}
 .cp-name-input{font-size:17px;font-weight:700;margin:0;letter-spacing:.5px;color:var(--ink);background:transparent;border:1px solid transparent;border-radius:6px;padding:1px 4px;max-width:180px;font-family:inherit}
 .cp-name-input:hover{border-color:#e7dfd0}.cp-name-input:focus{outline:none;border-color:#c89a4b;background:#fffdf8}
 .cp-brand small{display:block;color:var(--muted);font-size:10.5px;letter-spacing:1.2px}
@@ -220,7 +219,7 @@ const COLORS = {
 };
 const KIND_LABEL = { rule: '规则', person: '人物', self: '自我', thread: '话头', fact: '事实', episode: '经历' };
 const MIND_LABEL = {
-  proactive: '主动', gate: '被拦', thought: '念头', trigger: '触发', candidate: '候选',
+  proactive: '唤醒', spoken: '主动开口', gate: '被拦', thought: '念头', trigger: '触发', candidate: '候选',
   review: '复盘', followup: '跟进', intention: '意图', action: '动作', echo: '回声',
   memory: '记忆', silent: '静默', musing: '走神', recap: '回顾',
 };
@@ -282,7 +281,7 @@ export default {
 
         const head = el('div', 'cp-head');
         const brand = el('div', 'cp-brand');
-        const avatar = el('div', 'cp-avatar', '鲸');
+        const avatar = el('div', 'cp-avatar');
         const brandText = el('div');
         const title = el('input', 'cp-name-input');
         title.type = 'text';
@@ -444,8 +443,8 @@ export default {
           const hero = section('此刻');
           hero.classList.add('cp-now-hero');
           const row = el('div', 'cp-row');
-          const a = el('div', 'cp-avatar', '鲸');
-          a.style.width = '58px'; a.style.height = '58px'; a.style.fontSize = '28px';
+          const a = el('div', 'cp-avatar');
+          a.style.width = '58px'; a.style.height = '58px';
           const info = el('div');
           info.append(el('p', 'cp-name', d.name || '大肥鱼'));
           const rel = d.relationship;
@@ -474,7 +473,7 @@ export default {
 
           const stats = el('div', 'cp-stats');
           for (const [label, value] of [
-            ['今日主动', `${d.counts.proactiveToday} / ${d.counts.proactiveCap || '不限'}`],
+            ['今日主动', d.counts.proactiveToday + ' 次'],
             ['今日走神', `${d.counts.musingToday} / ${d.counts.musingCap}`],
           ]) {
             const box = el('div', 'cp-stat');
@@ -528,7 +527,7 @@ export default {
           bar.append(nowLine);
 
           const eventStyles = {
-            proactive: ['主动', '#c46e59'],
+            spoken: ['主动', '#c46e59'],
             gate: ['被拦', '#c9a24b'],
             journal: ['日记', '#8d7aa8'],
             memory: ['记忆', '#427f77'],
@@ -1616,7 +1615,7 @@ export default {
           const card = section('心理活动');
           const filters = el('div', 'cp-toolbar');
           filters.append(el('span', 'cp-toolhint', '筛选'));
-          const types = [['', '全部'], ['proactive', '主动'], ['gate', '被拦'], ['thought', '念头'], ['memory', '记忆'], ['trigger', '触发'], ['candidate', '候选'], ['review', '复盘'], ['action', '动作'], ['echo', '回声']];
+          const types = [['', '全部'], ['spoken', '主动开口'], ['proactive', '唤醒'], ['gate', '被拦'], ['thought', '念头'], ['memory', '记忆'], ['trigger', '触发'], ['candidate', '候选'], ['review', '复盘'], ['action', '动作'], ['echo', '回声']];
           for (const [value, label] of types) {
             const button = el('button', 'cp-chip', label);
             button.type = 'button';

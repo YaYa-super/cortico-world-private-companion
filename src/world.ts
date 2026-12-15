@@ -188,7 +188,7 @@ export class CompanionWorld implements World {
   private tickPromise: Promise<void> | null = null;
   private weatherInFlight = false;
   /** 最近一次 proactive push 的回执跟踪：区分“唤醒”与“真的产出可见正文”。 */
-  private wakeTracking: { at: string; lastAt: string; reason: string } | null = null;
+  private wakeTracking: { at: string; lastAt: string; reason: string; qq: string[] } | null = null;
   private wakeText = '';
   private wakeHadTool = false;
   /** 本轮 proactive 里的工具调用名与参数，用来识别 pet_say 这类 speak 工具。 */
@@ -429,7 +429,7 @@ export class CompanionWorld implements World {
   webUi(): WorldWebUiDecl {
     const cfg = this.cfg();
     const state = this.state;
-    const count = this.countToday();
+    const count = this.spokenCount();
     let stat = '尚未读取';
     try {
       stat = `状态 ${statSync(join(this.dataDir, STATE_FILE)).mtime.toLocaleString('zh-CN')}`;
@@ -478,7 +478,7 @@ export class CompanionWorld implements World {
       badges: [
         { label: '精力', value: Math.round(state.energy), tone: state.energy < 35 ? 'off' : 'on' },
         { label: '心情', value: moodLabel(state.mood), tone: state.mood < 40 ? 'off' : 'plain' },
-        { label: '今日主动', value: `${count}/${cfg.proactiveDailyCap || '∞'}` },
+        { label: '今日主动', value: count + ' 次' },
       ],
       promptDocs: [
         {
@@ -802,7 +802,7 @@ export class CompanionWorld implements World {
         energy: Math.round(this.state.energy),
         activity: this.state.activity,
         sleeping: this.state.sleeping,
-        proactiveToday: this.countToday(),
+        proactiveToday: this.spokenCount(),
         proactiveCap: this.cfg().proactiveDailyCap,
         musingToday: this.state.musingDay === localParts(new Date(), this.tz()).date ? this.state.musingCount : 0,
         musingCap: Number.isFinite(this.cfg().musingDailyCap) ? this.cfg().musingDailyCap : 2,
@@ -877,7 +877,7 @@ export class CompanionWorld implements World {
           name: profile.name, relation: profile.relation, birthday: profile.birthday, notes: profile.notes.slice(0, 3),
         } : null,
         counts: {
-          proactiveToday: this.countToday(), proactiveCap: this.cfg().proactiveDailyCap,
+          proactiveToday: this.spokenCount(), proactiveCap: this.cfg().proactiveDailyCap,
           musingToday, musingCap: Number.isFinite(this.cfg().musingDailyCap) ? this.cfg().musingDailyCap : 2,
           unanswered: this.state.cognitionUnanswered ?? 0,
         },
@@ -1174,6 +1174,7 @@ export class CompanionWorld implements World {
       },
       onAbort: (reason) => {
         if (!this.wakeTracking) return;
+        if (this.wakeTracking.qq.length) { this.finalizeWake(new Date()); this.save(true); return; }
         this.mind('silent', '主动轮中止，未拿到完整回执', {
           reason: this.wakeTracking.reason.slice(0, 80),
           abort: reason.slice(0, 60),
@@ -1185,12 +1186,14 @@ export class CompanionWorld implements World {
 
   /** 事件真正写入主 session 后才开始回执跟踪，避免把普通对话算成主动。 */
   onEventsSettled(
-    events: ReadonlyArray<{ type: string; source: string; meta?: Record<string, unknown> }>,
+    events: ReadonlyArray<{ type: string; source: string; contextDelivery?: string; meta?: Record<string, unknown> }>,
     outcome: 'delivered' | 'discarded',
   ): void {
     const wake = events.find((event) => event.type === 'companion.proactive' && event.source === this.id);
     if (!wake) return;
-    if (outcome === 'discarded') {
+    // 主人消息与唤醒同批时，保守按回复处理，不计入主动打扰。
+    if (outcome === 'discarded' || events.some(event => isHumanEvent(event)
+      && event.contextDelivery !== 'archive-only')) {
       this.clearWake();
       return;
     }
@@ -1199,6 +1202,7 @@ export class CompanionWorld implements World {
       at: now,
       lastAt: now,
       reason: String(wake.meta?.companionWake ?? ''),
+      qq: [],
     };
     this.wakeText = '';
     this.wakeHadTool = false;
@@ -1292,10 +1296,13 @@ export class CompanionWorld implements World {
       // 先处理用户回复/未回应，再生成上下文，follow-up 才能赶上这一轮。
       this.refreshCognitionFeedback(now);
       if (this.wakeTracking && now.getTime() - Date.parse(this.wakeTracking.lastAt) > 10 * 60_000) {
-        this.mind('error', '主动回执超时，未拿到完整输出', {
-          reason: this.wakeTracking.reason.slice(0, 80),
-        });
-        this.clearWake();
+        if (this.wakeTracking.qq.length) this.finalizeWake(now);
+        else {
+          this.mind('error', '主动回执超时，未拿到完整输出', {
+            reason: this.wakeTracking.reason.slice(0, 80),
+          });
+          this.clearWake();
+        }
         this.save(true);
       }
       await this.refreshWeather(now);
@@ -1889,13 +1896,15 @@ export class CompanionWorld implements World {
     if (!this.wakeTracking) return false;
     const direct = this.wakeText.trim();
     const toolSpeech = this.wakeToolSpeech();
-    const text = [...new Set([direct, ...toolSpeech].filter(Boolean))].join(' / ');
+    const qq = this.wakeTracking.qq;
+    const text = [...new Set([...qq, direct, ...toolSpeech].filter(Boolean))].join(' / ');
     if (text) {
+      if (!qq.length) this.countSpoken(now);
       this.noteSent(text, now, this.wakeTracking.reason);
       this.mind('spoken', `真的说了：${text.slice(0, 80)}`, {
         chars: text.length,
         reason: this.wakeTracking.reason.slice(0, 80),
-        ...(toolSpeech.length ? { via: 'pet_say' } : {}),
+        ...(qq.length ? { via: 'qq' } : toolSpeech.length ? { via: 'pet_say' } : {}),
       });
     } else if (this.wakeHadTool) {
       this.mind('silent', '唤醒了，但只调用了工具，没有可见正文', {
@@ -1918,11 +1927,6 @@ export class CompanionWorld implements World {
       try {
         args = JSON.parse(tool.args || '{}') as Record<string, unknown>;
       } catch {
-        continue;
-      }
-      if (tool.name === 'onebot_call') {
-        const sent = onebotSendText(args);
-        if (sent) out.push(sent);
         continue;
       }
       const text = tool.name === 'pet_say' ? args.script
@@ -1957,6 +1961,29 @@ export class CompanionWorld implements World {
       { text: text.slice(0, 200), reason: reason.slice(0, 200), at: now.toISOString() },
     ].filter((item) => Date.parse(item.at) > now.getTime() - 48 * 3_600_000).slice(-20);
     this.state.sentTexts = kept;
+  }
+
+  private spokenCount(now = new Date()): number {
+    const day = localParts(now, this.tz()).date;
+    const saved = this.state.spokenToday;
+    if (saved) return saved.day === day ? saved.count : 0;
+    // 旧版没有单独的计数器，只沿用已确认的发言，不从唤醒数猜测。
+    return (this.state.sentTexts ?? []).filter(item => Number.isFinite(Date.parse(item.at))
+      && localParts(new Date(item.at), this.tz()).date === day).length;
+  }
+
+  private countSpoken(now: Date): void {
+    this.state.spokenToday = { day: localParts(now, this.tz()).date, count: this.spokenCount(now) + 1 };
+  }
+
+  // QQ 只认 OneBot 成功回执。同轮多条、语音和桌宠并发只算一次。
+  private confirmQqSpeech(wake: CompanionWorld['wakeTracking'], text: string): void {
+    if (!wake || wake !== this.wakeTracking || !text) return;
+    wake.qq.push(text);
+    if (wake.qq.length === 1) {
+      this.countSpoken(new Date());
+      this.save(true);
+    }
   }
 
   private countToday(): number {
@@ -2276,7 +2303,9 @@ export class CompanionWorld implements World {
     const chance = Math.max(1, Math.min(50, Number(cfg.heartbeatChancePercent) || 8));
     if (Math.random() * 100 >= chance) return false;
     this.wakeReason = '忽然想看看你在不在';
-    const pushed = await this.push('companion.proactive', '忽然想看看你在不在。', 'flush');
+    const text = '【自己的念头】你闲下来，忽然想起了主人，有点好奇主人这会儿在做什么。'
+      + '主人没有发来新消息，也不一定在线。你可以主动找主人聊一句，也可以不说，继续做自己的事。';
+    const pushed = await this.push('companion.proactive', text, 'flush');
     if (!pushed?.delivered) return false;
     this.state.proactiveCount += 1;
     this.state.proactiveDay = p.date;
@@ -4085,7 +4114,9 @@ public static class IdleCheck {
     const errors = validateActionParams(action, params);
     if (errors.length) return `参数不对：${errors.join('；')}`;
     try {
+      const wake = this.wakeTracking;
       const result = await this.oneBot.call(action.name, params);
+      this.confirmQqSpeech(wake, onebotSendText(args));
       return `action ${action.name} 成功：${JSON.stringify(result).slice(0, 4000)}`;
     } catch (error) {
       return `action ${action.name} 失败：${error instanceof Error ? error.message : String(error)}`;
@@ -4356,16 +4387,19 @@ public static class IdleCheck {
     const targetId = trimText(args.target_id, 30);
     const text = trimText(args.text, 1000);
     if (!targetId || !text) return 'qq_send 需要 target_id 和 text。';
+    const wake = this.wakeTracking;
     try {
       if (args.voice === true) {
         if (text.length > 200) return 'QQ 语音最多 200 字。';
         const wav = await this.previewVoice(text, AbortSignal.timeout(30_000), false);
         if (!wav) return '语音合成未成功，请检查 GPT-SoVITS 的语音预览。';
         await this.oneBot.sendVoice(targetType, targetId, Buffer.from(wav, 'base64'));
+        this.confirmQqSpeech(wake, text);
         return `已发送语音到${targetType === 'group' ? '群' : 'QQ'} ${targetId}。`;
       }
       if (targetType === 'group') await this.oneBot.sendGroup(targetId, text);
       else await this.oneBot.sendPrivate(targetId, text);
+      this.confirmQqSpeech(wake, text);
       return `已发送到${targetType === 'group' ? '群' : 'QQ'} ${targetId}。`;
     } catch (error) {
       return `发送失败：${error instanceof Error ? error.message : String(error)}`;
@@ -4999,7 +5033,7 @@ public static class IdleCheck {
     return [
       `主动联系：${this.cfg().proactiveEnabled ? '开' : '关'}`,
       '下一次：等待生活/状态触发',
-      `今天已主动：${this.countToday()} 次（上限 ${this.cfg().proactiveDailyCap || '不限'}）`,
+      `今天实际主动：${this.spokenCount()} 次，已唤醒 ${this.countToday()} 次（唤醒上限 ${this.cfg().proactiveDailyCap || '不限'}）`,
       `上一次由头：${this.state.lastProactiveReason ?? '无'}`,
       `最近一次直接聊天：${lastUserAt ? formatLocal(new Date(lastUserAt).toISOString(), this.tz()) : '未找到'}`,
       blocked ? `现在不会开口：${blocked}。` : '现在可以开口。',

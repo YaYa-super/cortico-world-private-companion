@@ -149,25 +149,25 @@ test('utility：记忆由头绕过刚聊过成本', () => {
   assert.ok(result.score > 0.45, String(result.score));
 });
 
-test('onebot_call 的 send_* 算真正说出的内容', () => {
-  const w = world() as unknown as {
-    wakeTools: Array<{ id: string; name: string; args: string }>;
-    wakeToolSpeech: () => string[];
-  };
-  w.wakeTools = [
-    {
-      id: '1',
-      name: 'onebot_call',
-      args: JSON.stringify({
-        action: 'send_private_msg',
-        params: { message: [{ type: 'text', data: { text: '饭吃了没' } }, { type: 'image', data: { file: 'x.jpg' } }] },
-      }),
-    },
-    { id: '2', name: 'onebot_call', args: JSON.stringify({ action: 'send_group_msg', params: { message: '群里说一句' } }) },
-    { id: '3', name: 'onebot_call', args: JSON.stringify({ action: 'get_login_info', params: {} }) },
-    { id: '4', name: 'pet_say', args: JSON.stringify({ script: '喵' }) },
-  ];
-  assert.deepEqual(w.wakeToolSpeech(), ['饭吃了没', '群里说一句', '喵']);
+test('onebot_call 只计成功的 send_*，和桌宠同一轮只计一次', async t => {
+  const w = world({ qqChannelEnabled: true }) as any;
+  t.after(() => w.memoryStore.close());
+  w.onEventsSettled([{ type: 'companion.proactive', source: 'companion' }], 'delivered');
+  w.oneBot.call = async () => { throw new Error('offline'); };
+  const send = (action: string, params: object) => w.toolOneBotCall({ action, params, confirm: true });
+  assert.match(await send('send_private_msg', { user_id: 1, message: '失败的消息' }), /失败/);
+  assert.equal(w.spokenCount(), 0);
+  w.oneBot.call = async () => ({});
+  await send('get_login_info', {});
+  assert.equal(w.spokenCount(), 0);
+  assert.match(await send('send_private_msg', {
+    user_id: 1, message: [{ type: 'text', data: { text: '饭吃了没' } }, { type: 'image', data: { file: 'x.jpg' } }],
+  }), /成功/);
+  assert.match(await send('send_group_msg', { group_id: 2, message: '群里说一句' }), /成功/);
+  w.wakeTools = [{ id: '4', name: 'pet_say', args: JSON.stringify({ script: '喵' }) }];
+  w.onTurnEnded();
+  assert.equal(w.state.sentTexts.at(-1).text, '饭吃了没 / 群里说一句 / 喵');
+  assert.equal(w.spokenCount(), 1);
 });
 
 test('用户模型有内容时替代人物摘要', () => {
@@ -186,4 +186,25 @@ test('关掉用户模型后回退人物摘要', () => {
   const digest = w.memoryDigest();
   assert.equal(digest.model, undefined);
   assert.match(digest.person ?? '', /^他：/);
+});
+
+test('心跳标明是自己的念头，刚有别的主动唤醒也不额外等待', async t => {
+  const w = world({ heartbeatEnabled: true, heartbeatMinIdleMinutes: 120, heartbeatChancePercent: 8 }) as any;
+  t.after(() => w.memoryStore.close());
+  w.state.sleeping = false;
+  w.state.lastProactiveAt = new Date(+NOW - 60_000).toISOString();
+  w.probeLastUser = () => +NOW - 121 * 60_000;
+  t.mock.method(Math, 'random', () => 0.01);
+  const events: Array<{ text: string }> = [];
+  w.host = { pushEvent: async (event: { text: string }) => {
+    events.push(event);
+    return { cursor: 1, contextDelivery: 'deliver' };
+  }};
+  const before = w.state.proactiveCount;
+  assert.equal(await w.maybeHeartbeat(NOW), true);
+  assert.equal(w.state.proactiveCount, before + 1);
+  assert.match(events[0].text, /^【自己的念头】/);
+  assert.match(events[0].text, /主人没有发来新消息/);
+  assert.match(events[0].text, /可以不说/);
+  assert.equal(await w.maybeHeartbeat(new Date(+NOW + 59 * 60_000)), false);
 });

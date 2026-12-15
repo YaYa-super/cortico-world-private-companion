@@ -132,6 +132,8 @@ export interface CompanionState {
   lastHolidayAt: string;
   /** 下一次允许主动开口的时刻（ISO）；null 表示还没排。 */
   proactiveDueAt: string | null;
+  /** 实际主动开口轮次，独立于唤醒额度和仅保留 20 条的去重历史。 */
+  spokenToday?: { day: string; count: number };
   proactiveCount: number;
   proactiveDay: string;
   lastProactiveAt: string | null;

@@ -6,7 +6,7 @@ const BILI_CSS = `
   background:linear-gradient(180deg,#faf7ef 0%,#f3eee3 100%);border-radius:18px;padding:18px 20px 24px;min-height:100%}
 .cpb *{box-sizing:border-box}
 .cpb-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-bottom:13px;border-bottom:1px solid var(--line)}
-.cpb-avatar{width:42px;height:42px;border-radius:14px;display:grid;place-items:center;background:linear-gradient(145deg,#e28ba1,#a95370);color:#fff;font-size:18px;font-weight:600;box-shadow:0 5px 14px #a9537030}
+.cpb-avatar{width:50px;height:50px;border-radius:14px;flex:none;background:#fff url('../../assets/bili.webp') center/cover no-repeat;box-shadow:0 5px 14px #a9537030}
 .cpb-title{margin:0;font-size:18px;font-weight:650}.cpb-sub{color:var(--muted);font-size:11px;margin-top:2px}
 .cpb-grow{flex:1}.cpb-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:#fffdf8;border-radius:999px;padding:4px 10px;font-size:11px;color:var(--muted)}
 .cpb-chip b{font-weight:600;color:var(--ink)}.cpb-dot{width:7px;height:7px;border-radius:50%;background:#c6a04a}.cpb-dot.on{background:#4f9478}.cpb-dot.bad{background:#b0604d}
@@ -57,7 +57,7 @@ export default {
         const el = (tag, cls, text) => { const node = doc.createElement(tag); if (cls) node.className = cls; if (text !== undefined) node.textContent = text; return node; };
         const app = el('div', 'cpb');
         const head = el('div', 'cpb-head');
-        head.append(el('div', 'cpb-avatar', 'B'));
+        head.append(el('div', 'cpb-avatar'));
         const brand = el('div'); brand.append(el('h1', 'cpb-title', 'B站'), el('div', 'cpb-sub', '视频与一起看')); head.append(brand, el('div', 'cpb-grow'));
         const chip = el('span', 'cpb-chip'); const chipDot = el('span', 'cpb-dot'); const chipText = el('b', '', '读取中'); chip.append(chipDot, chipText);
         const togetherBtn = el('button', 'cpb-btn primary', '一起看'); togetherBtn.type = 'button'; head.append(chip, togetherBtn);

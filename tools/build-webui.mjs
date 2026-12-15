@@ -19,7 +19,13 @@ const modules = [
 ];
 const chunks = [];
 for (const [name, file] of modules) {
-  const code = readFileSync(join(dir, file), 'utf8').replace(/export default\s+/, 'return ');
+  const code = readFileSync(join(dir, file), 'utf8')
+    .replace(/export default\s+/, 'return ')
+    // 宿主只提供 client.js，头像也要随模块内联。
+    .replace(/url\('\.\.\/\.\.\/assets\/([\w-]+\.(png|webp))'\)/g, (_, asset, type) => {
+      const data = readFileSync(join(here, '..', 'assets', asset)).toString('base64');
+      return "url('data:image/" + type + ";base64," + data + "')";
+    });
   chunks.push(`const ${name} = (() => {\n${code}\n})();`);
 }
 let base = readFileSync(join(dir, 'client.base.js'), 'utf8');

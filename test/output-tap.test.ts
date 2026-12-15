@@ -159,3 +159,62 @@ test('pet_say 工具调用也算 spoken', async () => {
   assert.match(mind, /spoken/);
   await w.stop();
 });
+
+test('今日主动只计算实际开口轮次，QQ 成功才算，和唤醒额度分开', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'companion-contact-count-'));
+  const ctx = { id: 'companion', cfg: { ...defaults(), qqChannelEnabled: true, proactiveDailyCap: 4 },
+    timezone: 'Asia/Shanghai', dataDir, botDir: dataDir, packageDir: dataDir, repoRoot: dataDir,
+    secret: () => '', storeSecret() {}, persist() {}, async restart() {} };
+  const w = create(ctx as never) as any;
+  t.after(() => w.memoryStore.close());
+  const count = async () => (await w.webUi().invoke('life', 'overview', [])).proactiveToday;
+  const wake = () => w.onEventsSettled([{ type: 'companion.proactive', source: 'companion' }], 'delivered');
+  const send = (voice = false) => w.toolQqSend({ target_id: '12345', text: voice ? '语音问候' : '想你了', voice });
+  w.state.proactiveCount = 4;
+  wake();
+  w.onTurnEnded();
+  assert.equal(await count(), 0);
+  w.oneBot.sendPrivate = async () => { throw new Error('offline'); };
+  wake();
+  assert.match(await send(), /发送失败/);
+  w.onTurnEnded();
+  assert.equal(await count(), 0);
+  w.oneBot.sendPrivate = async () => ({});
+  await send();
+  w.onTurnEnded();
+  assert.equal(await count(), 0);
+  w.onEventsSettled([
+    { type: 'companion.proactive', source: 'companion' },
+    { type: 'qq.message', source: 'qq', origin: 'external', senderKey: '12345', text: '在吗' },
+  ], 'delivered');
+  await send();
+  w.onTurnEnded();
+  assert.equal(await count(), 0);
+  wake();
+  await send();
+  await send();
+  w.onTurnEnded();
+  assert.equal(await count(), 1);
+  assert.equal(w.state.sentTexts.at(-1).text, '想你了');
+  w.previewVoice = async () => 'UklGRg==';
+  w.oneBot.sendVoice = async () => ({});
+  wake();
+  await send(true);
+  w.outputTap().onAbort('interrupted after send');
+  assert.equal(await count(), 2);
+  assert.match(readFileSync(join(dataDir, 'private-companion', 'mind.jsonl'), 'utf8'), /语音问候/);
+  for (let i = 0; i < 21; i++) {
+    wake();
+    w.outputTap().onEvent({ type: 'response.output_text.delta', delta: '你好' });
+    w.onTurnEnded();
+  }
+  assert.equal(await count(), 23);
+  assert.equal(w.countToday(), 4);
+  assert.equal(w.webUi().badges.find((b: any) => b.label === '今日主动').value, '23 次');
+  w.memoryStore.close();
+  const next = create(ctx as never) as any;
+  t.after(() => next.memoryStore.close());
+  assert.equal((await next.webUi().invoke('life', 'overview', [])).proactiveToday, 23);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 86400000 });
+  assert.equal((await next.webUi().invoke('life', 'overview', [])).proactiveToday, 0);
+});

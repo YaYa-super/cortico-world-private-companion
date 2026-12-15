@@ -6,7 +6,7 @@ const QQ_CSS = `
   background:linear-gradient(180deg,#faf7ef 0%,#f3eee3 100%);border-radius:18px;padding:18px 20px 24px;min-height:100%}
 .cpq *{box-sizing:border-box}
 .cpq-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-bottom:14px;border-bottom:1px solid var(--line)}
-.cpq-avatar{width:42px;height:42px;border-radius:14px;display:grid;place-items:center;background:linear-gradient(145deg,#6b9bc6,#3d6c97);color:#fff;font-size:18px;font-weight:600;box-shadow:0 5px 14px #3d6c9730}
+.cpq-avatar{width:50px;height:50px;border-radius:14px;flex:none;background:#fff url('../../assets/qq.webp') center/cover no-repeat;box-shadow:0 5px 14px #3d6c9730}
 .cpq-brand{min-width:0}.cpq-title{margin:0;font-size:18px;font-weight:650;letter-spacing:.2px}.cpq-sub{margin-top:2px;color:var(--muted);font-size:11px}
 .cpq-grow{flex:1}.cpq-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:#fffdf8;border-radius:999px;padding:4px 10px;font-size:11px;color:var(--muted)}
 .cpq-dot{width:7px;height:7px;border-radius:50%;background:#a9a190}.cpq-dot.on{background:#4f9478}.cpq-dot.wait{background:#c6a04a}.cpq-dot.bad{background:#b0604d}
@@ -62,7 +62,7 @@ export default {
         const app = el('div', 'cpq');
         const head = el('div', 'cpq-head');
         head.append(
-          el('div', 'cpq-avatar', 'Q'),
+          el('div', 'cpq-avatar'),
           (() => { const b = el('div', 'cpq-brand'); b.append(el('h1', 'cpq-title', 'QQ'), el('div', 'cpq-sub', '原生 OneBot 通道')); return b; })(),
           el('div', 'cpq-grow'),
         );

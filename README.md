@@ -5,7 +5,7 @@
 > 把 AstrBot 插件 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（中文名同样是「我会永远陪着你」）里
 > **“有自己的生活、会在合适的时候主动开口”** 这套机制，独立实现成 Coopanion 的 World 扩展。
 
-npm：`cortico-world-private-companion` · 当前 `0.12.1`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
+npm：`cortico-world-private-companion` · 当前 `0.12.2`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
 
 ## 致谢与来源
 
@@ -111,7 +111,7 @@ QQ 和 B站都可以单独关闭；只开记忆也完整可用，打开通道后
 ```powershell
 cd "D:\Coopanion\data\extensions"
 # package.json → dependencies 加：
-#   "cortico-world-private-companion": "^0.12.1"
+#   "cortico-world-private-companion": "^0.12.2"
 node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-frozen-lockfile
 ```
 
@@ -207,7 +207,7 @@ node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-fr
 World 页提供「生活与记忆」面板（`src/webui/client.js`）：
 
 - **概览**：记录/事件数、kind 与 scope 分布、规则/人物/话头、归档、合并摘要、隔离区、上次巩固/合并/反思；
-- **此刻**：心情/精力/正在做什么、今日主动与走神额度；
+- **此刻**：心情/精力/正在做什么、今日实际主动开口次数与走神额度；
 - **最近记忆**：最近 12 条，分「你的情绪」和「我当时的感受」两列，带类型、重要度；
 - **心理活动**：只记决策的时间线（主动/回声/记忆/夜间/错误），可按类型过滤；
 - **检索**：关键词 + scope（`main` / `qq:<号>` / `*`），只读；

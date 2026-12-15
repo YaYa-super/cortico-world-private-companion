@@ -72,7 +72,7 @@ export interface CompanionConfig {
   proactiveMinGapMin: number;
   /** @deprecated 旧计时器参数，保留兼容，不再使用。 */
   proactiveJitterMin: number;
-  /** 每天主动上限（0 = 不限制，不建议）。 */
+  /** 每天主动唤醒上限（0 = 不限制，不建议）。 */
   proactiveDailyCap: number;
   /** 开口决策：gate 旧闸门；shadow 只记效用不改行为；utility 用效用模型。 */
   proactiveDecision: '综合判断' | '只记录' | '固定阈值' | 'gate' | 'shadow' | 'utility';
@@ -480,8 +480,8 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
       },
       'worlds.companion.proactiveDailyCap': {
         type: 'integer',
-        title: '每天主动上限',
-        description: '每天最多主动联系几次；0 表示不限制，建议按角色关系设为 2-6 次。',
+        title: '每天主动唤醒上限',
+        description: '限制每天主动唤醒的次数，0 表示不限。唤醒后保持沉默仍会消耗额度，面板「今日主动」只统计实际开口的轮次。',
         minimum: 0,
         maximum: 24,
         'x-suffix': '次',
