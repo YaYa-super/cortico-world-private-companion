@@ -208,3 +208,117 @@ test('心跳标明是自己的念头，刚有别的主动唤醒也不额外等�
   assert.match(events[0].text, /可以不说/);
   assert.equal(await w.maybeHeartbeat(new Date(+NOW + 59 * 60_000)), false);
 });
+
+const DAY = 86_400_000;
+
+function threadFixture(t: import('node:test').TestContext, due?: string) {
+  t.mock.timers.enable({ apis: ['Date'], now: +NOW - 10 * DAY });
+  const w = world() as any;
+  t.after(() => w.memoryStore.close());
+  const { id } = w.memoryStore.add({ kind: 'thread', text: '旧话题测试', details: { due } });
+  const events: Array<{ text: string; meta: Record<string, string> }> = [];
+  w.host = { pushEvent: async (e: typeof events[number]) => {
+    events.push(e);
+    return { cursor: events.length, contextDelivery: 'deliver' };
+  }};
+  w.probeLastUser = () => null;
+  Object.assign(w.state, { energy: 70, mood: 50, sleeping: false, lastSleeping: false, agenda: [] });
+  function schedule(day: number) {
+    const now = new Date(+NOW + day * DAY);
+    t.mock.timers.setTime(+now);
+    w.scheduleProactiveTriggers(now);
+    return w.state.pendingTrigger;
+  }
+  async function wake(day: number) {
+    assert.equal(schedule(day)?.threadId, id);
+    assert.equal(await w.maybeProactiveInner(new Date()), true);
+    const event = events.at(-1)!;
+    assert.equal(event.meta.companionThreadId, id);
+    w.onEventsSettled([event], 'delivered');
+    return event.text;
+  }
+  function finish(name = 'end_turn') {
+    w.outputTap().onEvent({ type: 'response.output_item.added', item: { type: 'function_call', name } });
+    w.onTurnEnded();
+  }
+  return { w, id, schedule, wake, finish };
+}
+
+test('连续主动沉默 2、3、4 次后分别退让 2、4、7 天，实际发言后恢复', async t => {
+  const { w, id, schedule, wake, finish } = threadFixture(t);
+  const priorities = [];
+  for (const day of [0, 1, 3, 7]) {
+    priorities.push(schedule(day).salience);
+    await wake(day);
+    finish();
+    assert.ok(!w.state.pendingFollowupThreadId);
+    assert.equal(w.state.cognitionAwaitingReply, false);
+    if (day > 0) assert.equal(schedule(day + 1), null);
+  }
+  assert.equal(priorities[0], priorities[1]);
+  assert.ok(priorities[1] > priorities[2] && priorities[2] > priorities[3]);
+  assert.equal(schedule(13), null);
+  await wake(14);
+  w.outputTap().onEvent({ type: 'response.output_text.delta', delta: '后来怎么样啦？' });
+  finish();
+  assert.equal(w.state.threadSilence[id], undefined);
+  assert.equal(w.state.pendingFollowupThreadId, id);
+  assert.equal(schedule(15).salience, 0.7);
+});
+
+test('鱼鱼可以明确放下长期无进展的话题，原文保留且不再唤醒', async t => {
+  const { w, id, wake, finish, schedule } = threadFixture(t);
+  const text = await wake(0);
+  assert.ok(text.includes(id) && text.includes('companion_thread'));
+  await w.toolThread({ id, action: 'cancel' });
+  finish();
+  assert.equal(w.memoryStore.openThreads().length, 0);
+  assert.equal(w.memoryStore.entries().find((x: { id: string }) => x.id === id).text, '旧话题测试');
+  assert.equal(schedule(10), null);
+});
+
+test('明确期限的约定不因沉默降权，不引导放下', async t => {
+  const { w, wake, finish, schedule } = threadFixture(t, NOW.toISOString());
+  for (const day of [0, 1, 2]) {
+    assert.equal(schedule(day).salience, 0.9);
+    assert.doesNotMatch(await wake(day), /companion_thread/);
+    finish();
+  }
+  assert.equal(Object.keys(w.state.threadSilence ?? {}).length, 0);
+});
+
+test('中断、尝试发 QQ 和用户同批消息不算主动沉默，更新话题后清除降权', async t => {
+  const { w, id, wake, finish } = threadFixture(t);
+  await wake(0);
+  w.outputTap().onAbort('cancelled');
+  await wake(1);
+  finish('qq_send');
+  await wake(2);
+  w.onEventsSettled([{ type: 'companion.proactive', source: 'companion', meta: { companionThreadId: id } },
+    { type: 'qq.message', source: 'qq', origin: 'external', senderKey: '123', text: '在吗' }], 'delivered');
+  finish();
+  assert.equal(w.state.threadSilence?.[id], undefined);
+  await wake(3);
+  finish();
+  assert.equal(w.state.threadSilence[id].count, 1);
+  await w.toolThread({ id, action: 'update', what: '新的进展' });
+  assert.equal(w.state.threadSilence[id], undefined);
+});
+
+test('主动联系异常后本轮走神、认知和意图仍能执行', async t => {
+  const w = world({ memoryEnabled: false }) as any;
+  t.after(() => w.memoryStore.close());
+  const steps: string[] = [];
+  for (const method of ['syncQqChannel', 'refreshState', 'captureIncoming', 'scheduleNightly',
+    'refreshCognitionFeedback', 'refreshWeather', 'refreshHolidays', 'scheduleProactiveTriggers',
+    'offerIdleActivity', 'pollBiliNotices', 'remindPendingQqMedia', 'pushContext']) {
+    w[method] = async () => {};
+  }
+  w.host = { log: { warn: (msg: string) => steps.push(msg) } };
+  w.maybeProactive = async () => { throw new Error('simulated'); };
+  w.maybeMuse = async () => steps.push('muse');
+  w.scheduleCognition = () => steps.push('think');
+  w.processIntentions = async () => steps.push('intent');
+  await w.tick(true);
+  assert.deepEqual(steps, ['[companion] 主动联系检查失败', 'muse', 'think', 'intent']);
+});

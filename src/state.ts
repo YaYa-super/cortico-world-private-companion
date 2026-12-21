@@ -99,6 +99,8 @@ export interface CompanionState {
   sentTexts: Array<{ text: string; reason?: string; at: string }>;
   /** thread id → 最近一次触发/联系的日期（YYYY-MM-DD），同一 thread 每天最多一次。 */
   threadDay: Record<string, string>;
+  /** 没有明确期限的旧话头，按记录 id 追踪连续主动沉默。 */
+  threadSilence?: Record<string, { count: number; at: string }>;
   /** 尚未落地的意图；只保留最近一小段。 */
   intentions: Intention[];
   /** 实验性认知：上次真正联系的时间、未回应次数、是否在等回复。 */

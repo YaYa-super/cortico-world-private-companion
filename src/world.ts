@@ -61,6 +61,7 @@ const TICK_MS = 60_000;
 const BILI_SELF_WATCH_IDLE_MS = 30 * 60_000;
 const IDLE_DECISION_TTL = 10 * 60_000;
 const IDLE_MIN_GAP = 45 * 60_000;
+const BILI_SHARE_RETRY_MS = 15 * 60_000;
 const BILI_WATCH_REVIEW_LIFETIME_MS = 12 * 3_600_000;
 /** 两次主动之间的最小间隔（反连续打扰；不是排程计时器）。 */
 const CONTACT_GAP_MS = 30 * 60_000;
@@ -188,7 +189,7 @@ export class CompanionWorld implements World {
   private tickPromise: Promise<void> | null = null;
   private weatherInFlight = false;
   /** 最近一次 proactive push 的回执跟踪：区分“唤醒”与“真的产出可见正文”。 */
-  private wakeTracking: { at: string; lastAt: string; reason: string; qq: string[] } | null = null;
+  private wakeTracking: { at: string; lastAt: string; reason: string; threadId?: string; qq: string[] } | null = null;
   private wakeText = '';
   private wakeHadTool = false;
   /** 本轮 proactive 里的工具调用名与参数，用来识别 pet_say 这类 speak 工具。 */
@@ -1202,6 +1203,7 @@ export class CompanionWorld implements World {
       at: now,
       lastAt: now,
       reason: String(wake.meta?.companionWake ?? ''),
+      threadId: typeof wake.meta?.companionThreadId === 'string' ? wake.meta.companionThreadId : undefined,
       qq: [],
     };
     this.wakeText = '';
@@ -1241,6 +1243,7 @@ export class CompanionWorld implements World {
     text: string,
     trigger: 'piggyback' | 'flush',
     blobs?: BlobInput[],
+    threadId?: string,
   ): Promise<{ cursor: number; delivered: boolean } | null> {
     if (!this.host) return null;
     try {
@@ -1250,7 +1253,7 @@ export class CompanionWorld implements World {
         source: this.id,
         origin: 'internal',
         text,
-        ...(type === 'companion.proactive' ? { meta: { companionWake: this.wakeReason } } : {}),
+        ...(type === 'companion.proactive' ? { meta: { companionWake: this.wakeReason, ...(threadId ? { companionThreadId: threadId } : {}) } } : {}),
         ...(blobs?.length ? { blobs } : {}),
       }, { trigger });
       const delivery = (env as { contextDelivery?: string }).contextDelivery;
@@ -1312,7 +1315,11 @@ export class CompanionWorld implements World {
       void this.pollBiliNotices(now);
       void this.remindPendingQqMedia(now);
       await this.pushContext();
-      const woke = await this.maybeProactive(now);
+      // 主动联系异常时仍推进走神、认知和已排好的意图。
+      const woke = await this.maybeProactive(now).catch((error) => {
+        this.host?.log.warn('[companion] 主动联系检查失败', String(error));
+        return false;
+      });
       if (!woke) await this.maybeMuse(now);
       this.scheduleCognition(now);
       await this.processIntentions(now);
@@ -1497,7 +1504,8 @@ export class CompanionWorld implements World {
       } else {
         const touched = Date.parse(thread.details?.lastTouchedAt ?? thread.ts);
         if (Number.isFinite(touched) && now.getTime() - touched > 3 * 86_400_000) {
-          push(`thread-stale:${thread.id}`, `有件事一直没下文：${what}`, 'memory', 0.7, thread.id);
+          const priority = this.threadPriority(thread, now);
+          if (!priority.cooling) push(`thread-stale:${thread.id}`, `有件事一直没下文：${what}`, 'memory', 0.7 - priority.penalty, thread.id);
         }
       }
     }
@@ -1579,8 +1587,11 @@ export class CompanionWorld implements World {
     const threadDay = this.state.threadDay ?? {};
     const threads = this.memoryStore.openThreads(0)
       .filter((thread) => threadDay[thread.id] !== p.date)
+      .map(thread => ({ thread, priority: this.threadPriority(thread, now) }))
+      .filter(({ priority }) => !priority.cooling)
+      .sort((a, b) => a.priority.penalty - b.priority.penalty)
       .slice(0, 2)
-      .map((thread) => ({ id: thread.id, text: thread.text, what: thread.details?.what }));
+      .map(({ thread, priority }) => ({ id: thread.id, text: thread.text, what: thread.details?.what, salience: 0.8 - priority.penalty }));
     const episodes = this.memoryStore.highIntensityEpisodes(7, 2)
       .map((episode) => ({ id: episode.id, text: episode.text }));
     const episodeIds = new Set(episodes.map((episode) => episode.id));
@@ -1871,7 +1882,9 @@ export class CompanionWorld implements World {
     const text = `【自己的念头】${intention.text}
 这是你自己想到的，可以自然地说一句，也可以不说。`;
     this.wakeReason = intention.text;
-    const pushed = await this.push('companion.proactive', text, 'flush');
+    const threadId = intention.refs?.threadId ? String(intention.refs.threadId) : undefined;
+    if (threadId && this.state.threadDay?.[threadId] === p.date) return { ok: false, reason: '这条话头今天已考虑过' };
+    const pushed = await this.pushContact(text, now, threadId);
     if (!pushed?.delivered) return { ok: false, reason: '未投递，稍后再说' };
     if (intention.refs?.threadId) this.markThreadDay(String(intention.refs.threadId), now);
     this.state.pendingTrigger = null;
@@ -1879,13 +1892,11 @@ export class CompanionWorld implements World {
     this.state.proactiveDay = p.date;
     this.state.lastProactiveAt = now.toISOString();
     this.state.lastProactiveReason = `认知念头：${intention.text.slice(0, 40)}`;
-    this.state.lastCognitionContactAt = now.toISOString();
-    this.state.lastCognitionContactText = intention.text;
-    this.state.cognitionAwaitingReply = true;
     this.state.proactiveDueAt = null;
-    if (intention.refs?.threadId) {
-      this.state.pendingFollowupThreadId = String(intention.refs.threadId);
-      this.state.pendingFollowupAt = now.toISOString();
+    if (!threadId) {
+      this.state.lastCognitionContactAt = now.toISOString();
+      this.state.lastCognitionContactText = intention.text;
+      this.state.cognitionAwaitingReply = true;
     }
     this.save(true);
     return { ok: true, reason: '已放行' };
@@ -1898,6 +1909,7 @@ export class CompanionWorld implements World {
     const toolSpeech = this.wakeToolSpeech();
     const qq = this.wakeTracking.qq;
     const text = [...new Set([...qq, direct, ...toolSpeech].filter(Boolean))].join(' / ');
+    if (this.wakeTracking.threadId) this.settleThread(this.wakeTracking.threadId, Boolean(text), now);
     if (text) {
       if (!qq.length) this.countSpoken(now);
       this.noteSent(text, now, this.wakeTracking.reason);
@@ -1943,6 +1955,53 @@ export class CompanionWorld implements World {
     this.wakeText = '';
     this.wakeHadTool = false;
     this.wakeTools = [];
+  }
+
+  private threadPriority(thread: MemoryRecord, now: Date) {
+    const age = now.getTime() - Date.parse(thread.details?.lastTouchedAt ?? thread.ts);
+    const stale = !thread.details?.due && age >= 3 * 86_400_000;
+    const prior = this.state.threadSilence?.[thread.id];
+    const elapsed = prior ? now.getTime() - Date.parse(prior.at) : Infinity;
+    const count = stale && prior && elapsed <= age ? prior.count : 0;
+    const days = count < 2 ? 0 : count === 2 ? 2 : count === 3 ? 4 : 7;
+    return { stale, count, cooling: days > 0 && elapsed < days * 86_400_000,
+      penalty: Math.min(3, Math.max(0, count - 1)) * 0.07,
+      canRelease: stale && age >= 7 * 86_400_000 };
+  }
+
+  /** 只在原本就要唤醒时请角色复核，不额外发起模型调用。 */
+  private async pushContact(text: string, now: Date, threadId?: string) {
+    if (threadId) {
+      const thread = this.memoryStore.openThreads(0).find(item => item.id === threadId);
+      if (!thread) return null;
+      const priority = this.threadPriority(thread, now);
+      if (priority.cooling) return null;
+      if (priority.canRelease) {
+        text += NL + `这条旧话题已至少一周没有进展，之前连续沉默 ${priority.count} 次。如果你觉得已经不必再追问，可用 companion_thread(action="cancel", id="${threadId}") 放下它，原文保留。真实承诺、待办或不确定的事请保留，沉默也可以。不要向主人复述这段提示。`;
+      }
+    }
+    return this.push('companion.proactive', text, 'flush', undefined, threadId);
+  }
+
+  private settleThread(id: string, spoken: boolean, now: Date): void {
+    const thread = this.memoryStore.openThreads(0).find(item => item.id === id);
+    if (!thread) return;
+    if (spoken) {
+      if (this.state.threadSilence) delete this.state.threadSilence[id];
+      this.state.pendingFollowupThreadId = id;
+      this.state.pendingFollowupAt = now.toISOString();
+      this.state.lastCognitionContactAt = now.toISOString();
+      this.state.lastCognitionContactText = this.wakeTracking?.reason ?? '';
+      this.state.cognitionAwaitingReply = true;
+      return;
+    }
+    // 未投递、中止、工具失败或混合回合都不能推断为主动沉默。
+    if (!this.wakeTools.length || !this.wakeTools.every(tool => tool.name === 'end_turn')) return;
+    const priority = this.threadPriority(thread, now);
+    if (!priority.stale) return;
+    const count = priority.count + 1;
+    (this.state.threadSilence ??= {})[id] = { count, at: now.toISOString() };
+    this.mind('review', `旧话题连续沉默 ${count} 次`, { threadId: id, count });
   }
 
   /** 同一 thread 每天最多真正联系一次（投递成功后才写）。 */
@@ -2379,17 +2438,19 @@ export class CompanionWorld implements World {
       this.state.proactiveDueAt = null;
     }
     // 看完后由角色明确选择分享，才可以带着这件事来走主动联系。
-    const watchReview = !this.state.pendingTrigger && cfg.biliChannelEnabled
+    // 已约好分享的视频优先于普通旧话题。保留原候选，分享暂缓后仍可处理它。
+    const pending = this.state.pendingTrigger;
+    const watchReview = (!pending || pending.key.startsWith('thread-stale:')) && cfg.biliChannelEnabled
       ? this.state.biliWatchReviews.find((item) => item.dueAt && Date.parse(item.dueAt) <= now.getTime()
         && now.getTime() - Date.parse(item.at) < BILI_WATCH_REVIEW_LIFETIME_MS)
       : undefined;
-    const trigger = this.state.pendingTrigger ?? (watchReview ? {
+    const trigger: PendingTrigger | null = watchReview ? {
       key: watchReview.id,
       reason: '想聊聊自己看过的《' + watchReview.title + '》' + (watchReview.thought ? '，记得当时想的是：' + watchReview.thought : ''),
       source: 'bili',
       salience: 0.8,
       at: watchReview.dueAt ?? watchReview.at,
-    } : null);
+    } : pending;
     if (!trigger) return false;
     const at = Date.parse(trigger.at);
     if (!watchReview && (!Number.isFinite(at) || now.getTime() - at > 2 * 3_600_000)) {
@@ -2488,7 +2549,11 @@ export class CompanionWorld implements World {
       }
     };
     const retryWatchShare = () => {
-      if (watchReview) watchReview.dueAt = new Date(now.getTime() + BILI_SELF_WATCH_RETRY_MS).toISOString();
+      if (!watchReview) return;
+      watchReview.dueAt = new Date(now.getTime() + BILI_SHARE_RETRY_MS).toISOString();
+      this.mind('review', '视频分享暂缓，15 分钟后可再评估', {
+        watchId: watchReview.id, dueAt: watchReview.dueAt, code: decision.ok ? 'undelivered' : decision.code,
+      });
     };
     if (!decision.ok) {
       this.mind('review', decision.reason, {
@@ -2511,7 +2576,7 @@ export class CompanionWorld implements World {
     // 低精力分支已提前到决策之前，避免“刚聊完”的打扰成本阻止她休息。
 
     this.wakeReason = reason;
-    const pushed = await this.push('companion.proactive', text, 'flush');
+    const pushed = await this.pushContact(text, now, trigger.threadId);
     if (!pushed?.delivered) {
       if (watchReview) retryWatchShare();
       else clear();
@@ -2526,16 +2591,15 @@ export class CompanionWorld implements World {
     this.mind('action', '按触发候选唤醒', { score, action: 'contact', trigger: trigger.key });
     if (trigger.threadId) {
       this.state.surfacedThreads = { ...(this.state.surfacedThreads ?? {}), [trigger.threadId]: now.toISOString() };
-      this.state.pendingFollowupThreadId = trigger.threadId;
-      this.state.pendingFollowupAt = now.toISOString();
+    } else {
+      this.state.lastCognitionContactAt = now.toISOString();
+      this.state.lastCognitionContactText = reason;
+      this.state.cognitionAwaitingReply = true;
     }
     this.state.proactiveCount += 1;
     this.state.proactiveDay = p.date;
     this.state.lastProactiveAt = now.toISOString();
     this.state.lastProactiveReason = reason;
-    this.state.lastCognitionContactAt = now.toISOString();
-    this.state.lastCognitionContactText = reason;
-    this.state.cognitionAwaitingReply = true;
     clear();
     this.save(true);
     return true;
@@ -2835,7 +2899,7 @@ export class CompanionWorld implements World {
     const fits = (duration: number): boolean => !duration || (duration >= minSec && duration <= maxSec);
     let candidate: { bvid: string; title: string } | null = null;
     if (wanted) {
-      const hits = await this.bili.search(wanted, 8).catch(() => []);
+      const hits = await this.bili.search(wanted, 8);
       const first = hits.find((item) => fits(item.duration));
       if (first) candidate = { bvid: first.bvid, title: first.title };
     } else {
@@ -3143,6 +3207,7 @@ export class CompanionWorld implements World {
     if (!uid) return '需要登录 B站才能互动。';
     const recorded = this.biliInteractions(uid, bvid)[action];
     if (recorded) return recorded === 'pending' ? BILI_INTERACTION_PENDING : BILI_ALREADY_DONE[action];
+    if (action === 'coin' && bili.coinPause) return bili.coinPause;
     const reacted = action === 'like' ? await bili.hasLiked(bvid) : (await bili.coinsForVideo(bvid)) > 0;
     const afterCheck = this.biliInteractions(uid, bvid)[action];
     if (reacted || afterCheck) return !reacted && afterCheck === 'pending' ? BILI_INTERACTION_PENDING : BILI_ALREADY_DONE[action];
@@ -3595,9 +3660,10 @@ export class CompanionWorld implements World {
       if (!modes.length) return failed('暂时没有可用的观看方式。');
       const min = continuedWatchId ? 0 : cfg.minMinutes * 60, max = cfg.maxMinutes * 60;
       const lane = action === 'find_old' ? 'rewatch' : 'discover';
+      if (action === 'find_new' && offer.account.searchPause) return failed(offer.account.searchPause);
       const menu = action === 'find_new'
         ? await idleVideoMenu(offer.account, this.biliWatch, query, min, max, false).catch(() => null) : undefined;
-      if (menu === null) return failed('B站搜索失败，请稍后再试。');
+      if (menu === null) return failed(offer.account.searchPause || 'B站搜索失败，本轮不要重复搜索。');
       const candidates = action === 'find_old'
         ? shortlist([...this.biliWatch.searchTitle(query).map((item) => ({ ...item, duration: item.duration ?? 0 })),
           ...offer.videos.rewatch.filter((item) => item.title.includes(query))], min, max)
@@ -3701,7 +3767,7 @@ export class CompanionWorld implements World {
         day, lastAt: at, bvid, title: info.title,
         textCount: textCount + Number(!blobs), framesCount: framesCount + Number(Boolean(blobs)),
       });
-      const watchId = `bili:self:${bvid}:${at}`;
+      const watchId = `w${randomUUID().replaceAll('-', '').slice(0, 10)}`;
       this.state.biliWatchReviews = [
         ...this.state.biliWatchReviews.filter((item) => nowMs - Date.parse(item.at) < BILI_WATCH_REVIEW_LIFETIME_MS),
         { id: watchId, bvid, accountUid, title: info.title, at, dueAt: null },
@@ -3749,7 +3815,7 @@ export class CompanionWorld implements World {
     const now = Date.now();
     const review = this.state.biliWatchReviews.find((item) => item.id === id && !item.dueAt
       && now - Date.parse(item.at) < BILI_WATCH_REVIEW_LIFETIME_MS);
-    if (!review) return '这次观看不存在、已过期或已经决定过。';
+    if (!review) return '这次观看不存在、已过期或已经决定过。只可照抄【B站自己看】的观看编号，不要猜编号或重复提交。';
     const nextInterest = trimText(args.next_interest, 160);
     const history = nextInterest ? this.idleHistory() : null;
     let addedInterest = false;
@@ -4627,6 +4693,8 @@ public static class IdleCheck {
           ...(trimText(args.due, 40) ? { due: trimText(args.due, 40) } : {}),
         };
     if (!this.memoryStore.updateThread(id, patch)) return this.fail(`没找到话头 ${id.slice(0, 8)}。`);
+    if (this.state.threadSilence) delete this.state.threadSilence[id];
+    if (this.state.pendingTrigger?.threadId === id) this.state.pendingTrigger = null;
     if (this.state.pendingFollowupThreadId === id) {
       this.state.pendingFollowupThreadId = '';
       this.state.pendingFollowupAt = '';
@@ -4953,7 +5021,8 @@ public static class IdleCheck {
     const seeds: string[] = [];
     const person = this.memoryStore.people()[0];
     if (person) seeds.push(`- 他：${person.text.slice(0, 100)}`);
-    const thread = this.memoryStore.openThreads(1)[0];
+    const now = new Date();
+    const thread = this.memoryStore.openThreads(1).find(item => !this.threadPriority(item, now).cooling);
     if (thread) seeds.push(`- 没做完的事：${(thread.details?.what ?? thread.text).slice(0, 100)}`);
     for (const record of this.memoryStore.recent(2, this.activeScope())) seeds.push(`- 最近：${record.text.slice(0, 100)}`);
     return seeds.slice(0, 4);

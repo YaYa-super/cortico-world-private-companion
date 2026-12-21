@@ -1301,7 +1301,7 @@
         "properties": {
           "watch_id": {
             "type": "string",
-            "description": "自己看观察里的观看编号"
+            "description": "仅照抄【B站自己看】的观看编号。普通观看没有编号，不调用此工具。"
           },
           "decision": {
             "type": "string",

@@ -16,7 +16,7 @@ export interface ThoughtInput {
   activity: string;
   lastUserAt: number | null;
   journalToday: boolean;
-  threads: Array<{ id: string; text: string; what?: string }>;
+  threads: Array<{ id: string; text: string; what?: string; salience?: number }>;
   episodes?: Array<{ id: string; text: string }>;
   memories?: Array<{ id: string; text: string }>;
   currentAgenda?: string;
@@ -72,7 +72,7 @@ export function thinkAll(input: ThoughtInput, avoidKeys: string[] = []): Thought
     push({
       key: `thread:${thread.id}`,
       text: `上次没说完的事：${what}`,
-      salience: 0.8,
+      salience: thread.salience ?? 0.8,
       action: 'contact',
       source: 'memory',
       refs: { threadId: thread.id },

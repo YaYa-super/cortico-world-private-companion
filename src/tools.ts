@@ -557,7 +557,7 @@ export const TOOL_SPECS: ToolSpec[] = [
     name: 'bili_watch_review',
     description: '处理一次自己看。决定何时跟主人聊，并独立选择点赞、投一枚币、评论及评论里是否 @ 主人。确实想继续某件事，可以给自己留一句想法。',
     parameters: obj({
-      watch_id: { type: 'string', description: '自己看观察里的观看编号' },
+      watch_id: { type: 'string', description: '仅照抄【B站自己看】的观看编号。普通观看没有编号，不调用此工具。' },
       decision: { type: 'string', enum: ['now', 'later', 'private'], description: '现在聊、延后聊、这次不跟主人聊' },
       like: { type: 'boolean', description: '是否点赞，已点赞跳过' },
       coin: { type: 'boolean', description: '是否投一枚币，已投币跳过' },

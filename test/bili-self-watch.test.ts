@@ -664,3 +664,76 @@ test('兴趣最多五条，去重并逐条过期，过时编号不能误删替�
   const next = (await invite(new Date(+NOW + 163 * 3600000)))!;
   assert.deepEqual(next.text.match(/想法\d/g), ['想法2']);
 });
+
+for (const blocked of ['low-value', 'undelivered']) {
+  test('观后分享暂缓后退让 15 分钟，重载后仍能分享一次：' + blocked, async (t) => {
+    const { w, events, watch, makeWorld, host } = fixture(t, { proactiveEnabled: true });
+    await watch(NOW);
+    const id = events[0].meta?.watchId;
+    await w.tools().find(tool => tool.name === 'bili_watch_review')!.handler({ watch_id: id, decision: 'now' });
+    if (blocked === 'low-value') {
+      Object.assign(w, { decideProactive: () => ({ ok: false, reason: '暂缓', code: blocked, score: 0 }) });
+    } else {
+      Object.assign(w, { push: async () => ({ delivered: false }) });
+    }
+    assert.equal(await w.maybeProactiveInner(NOW), false);
+    assert.equal(w.state.biliWatchReviews[0].dueAt, new Date(+NOW + 900_000).toISOString());
+    w.memoryStore.close();
+    const next = makeWorld();
+    next.host = host;
+    t.mock.method(next, 'probeLastUser', () => +NOW - 45 * 60_000);
+    try {
+      assert.equal(await next.maybeProactiveInner(new Date(+NOW + 899_999)), false);
+      assert.equal(await next.maybeProactiveInner(new Date(+NOW + 900_000)), true);
+      assert.equal(next.state.biliWatchReviews.length, 0);
+      assert.equal(events.filter(e => e.type === 'companion.proactive').length, 1);
+    } finally { next.memoryStore.close(); }
+  });
+}
+
+test('观后决定用短编号，编号错误不猜测也不执行互动', async (t) => {
+  const { w, events, watch } = fixture(t);
+  await watch(NOW);
+  assert.match(String(events[0].meta?.watchId), /^w[0-9a-f]{10}$/);
+  const tool = w.tools().find(tool => tool.name === 'bili_watch_review')!;
+  assert.match(await tool.handler({ watch_id: 'w-invalid', decision: 'now', coin: true }), /不要猜/);
+  assert.equal(w.state.biliWatchReviews[0].dueAt, null);
+});
+
+test('搜索 412 后换关键词也不重试，投币 -401 单独退让，不影响点赞', async (t) => {
+  const { w } = fixture(t);
+  Object.assign(w.bili, { csrf: 'test' });
+  let searches = 0, coins = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.includes('/finger/spi')) return Response.json({ data: { b_3: 'test' } });
+    if (url.includes('/search/type')) return ++searches === 1
+      ? new Response(null, { status: 412 }) : Response.json({ code: 0, data: { result: [] } });
+    if (url.includes('/coin/add')) return Response.json({ code: ++coins === 1 ? -401 : 0 });
+    if (url.includes('/archive/like')) return Response.json({ code: 0 });
+    throw new Error('unexpected request');
+  });
+  await assert.rejects(w.bili.search('烤面包'), /412/);
+  await assert.rejects(w.bili.search('换个词'), /不要换关键词/);
+  assert.match((await w.bili.coin(NEW.bvid)).message, /-401/);
+  assert.equal((await w.bili.coin(OLD.bvid)).ok, false);
+  assert.equal((await w.bili.like(OLD.bvid)).ok, true);
+  assert.deepEqual([searches, coins], [1, 1]);
+  t.mock.timers.setTime(+NOW + 30 * 60_000);
+  await w.bili.search('新关键词');
+  assert.equal((await w.bili.coin(OLD.bvid)).ok, true);
+  assert.deepEqual([searches, coins], [2, 2]);
+});
+
+test('到期的视频分享可以排在普通旧话题前，不误删原候选', async (t) => {
+  const { w, events, watch } = fixture(t, { proactiveEnabled: true });
+  await watch(NOW);
+  await w.tools().find(tool => tool.name === 'bili_watch_review')!.handler({
+    watch_id: events[0].meta?.watchId, decision: 'now',
+  });
+  w.state.pendingTrigger = { key: 'thread-stale:a', threadId: 'a', source: 'memory',
+    at: NOW.toISOString(), reason: '旧话题', salience: 0.7 };
+  assert.equal(await w.maybeProactiveInner(NOW), true);
+  assert.match(events[1].text, /想聊聊自己看过的/);
+  assert.equal(w.state.pendingTrigger?.key, 'thread-stale:a');
+  assert.equal(w.state.biliWatchReviews.length, 0);
+});

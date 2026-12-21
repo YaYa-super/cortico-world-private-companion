@@ -100,7 +100,23 @@ function durationText(seconds: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+const BILI_PAUSE_MS = 30 * 60_000;
+class BiliRateLimitError extends Error {}
+
 export class BiliReadClient {
+  private searchRetryAt = 0;
+  private coinRetryAt = 0;
+
+  get searchPause(): string {
+    const minutes = Math.ceil((this.searchRetryAt - Date.now()) / 60_000);
+    return minutes > 0 ? `B站搜索被风控拦截（412），暂停搜索约 ${minutes} 分钟。本轮不要换关键词重试，可使用已有候选或休息。` : '';
+  }
+
+  get coinPause(): string {
+    const minutes = Math.ceil((this.coinRetryAt - Date.now()) / 60_000);
+    return minutes > 0 ? `B站拒绝投币（-401），暂停投币约 ${minutes} 分钟，不要重复尝试。` : '';
+  }
+
   private readonly cookieFile: string;
   private cookieHeader = '';
   private selfUid = '';
@@ -309,6 +325,7 @@ export class BiliReadClient {
 
   async coin(bvid: string, count = 1): Promise<{ ok: boolean; message: string }> {
     if (!this.csrf) return { ok: false, message: '登录态缺 bili_jct，投不了币' };
+    if (this.coinPause) return { ok: false, message: this.coinPause };
     const multiply = Math.max(1, Math.min(2, Math.round(count)));
     const form = new URLSearchParams({ bvid, multiply: String(multiply), select_like: '0', csrf: this.csrf });
     const response = await fetch('https://api.bilibili.com/x/web-interface/coin/add', {
@@ -318,6 +335,10 @@ export class BiliReadClient {
       signal: AbortSignal.timeout(20_000),
     });
     const payload = await this.readInteractionResponse(response);
+    if (payload.code === -401) {
+      this.coinRetryAt = Date.now() + BILI_PAUSE_MS;
+      return { ok: false, message: this.coinPause };
+    }
     return Number(payload.code) === 0 ? { ok: true, message: `已投 ${multiply} 币` } : { ok: false, message: `B站返回 ${String(payload.code)}：${String(payload.message || '')}` };
   }
 
@@ -721,7 +742,7 @@ export class BiliReadClient {
     if (this.cookieHeader) headers.cookie = this.cookieHeader;
     else if (this.cookie) headers.cookie = this.cookie;
     const response = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-    if (response.status === 412) throw new Error('B 站风控拦截（412），稍后再试或登录后读取。');
+    if (response.status === 412) throw new BiliRateLimitError('B 站风控拦截（412），稍后再试或登录后读取。');
     if (!response.ok) throw new Error(`B 站请求失败：HTTP ${response.status}`);
     return response;
   }
@@ -729,6 +750,7 @@ export class BiliReadClient {
   private async json(url: string): Promise<Record<string, unknown>> {
     const response = await this.get(url);
     const payload = await response.json() as Record<string, unknown>;
+    if (payload.code === -412) throw new BiliRateLimitError('B 站风控拦截（-412）');
     if (payload.code !== 0) {
       throw new Error(`B 站接口错误 ${String(payload.code)}：${String(payload.message || '')}`);
     }
@@ -741,7 +763,12 @@ export class BiliReadClient {
     const key = `search:${query}:${limit}`;
     const cached = this.cache.get(key);
     if (cached && Date.now() - cached.at < 60_000) return cached.value as BiliSearchItem[];
-    const payload = await this.json(`https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(query)}&page=1`);
+    if (this.searchPause) throw new Error(this.searchPause);
+    const payload = await this.json(`https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(query)}&page=1`).catch(error => {
+      if (!(error instanceof BiliRateLimitError)) throw error;
+      this.searchRetryAt = Date.now() + BILI_PAUSE_MS;
+      throw new Error(this.searchPause, { cause: error });
+    });
     const data = payload.data && typeof payload.data === 'object' ? payload.data as Record<string, unknown> : {};
     const result = Array.isArray(data.result) ? data.result : [];
     const hits = result.slice(0, Math.max(1, Math.min(20, limit))).map((item) => {
