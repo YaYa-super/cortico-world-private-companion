@@ -572,7 +572,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'bili_frames',
-    description: '下载 B 站视频并用 ffmpeg 抽最多 4 帧，给模型看画面；只读，不保留视频。',
+    description: '按时间抽取 B 站视频画面，缩略图不足时从正片补帧。只读，不保留视频。',
     parameters: obj(
       {
         bvid: { type: 'string', description: 'BV 号' },

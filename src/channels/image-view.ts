@@ -4,7 +4,8 @@
  * ffmpeg 是可选能力：环境变量 FFMPEG_PATH、@ffmpeg-installer/ffmpeg、PATH 任一可用即可。
  * 抽帧上限受工具层控制，避免把一条动图拆成几十张图烧 token。
  */
-import { spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
@@ -133,43 +134,40 @@ function usefulFrame(path: string): boolean {
   return mean >= 18 && variance >= 8;
 }
 
-export function cropSprite(path: string, cols: number, rows: number, cellW: number, cellH: number, count = 4, seed = ''): ImageBlob[] {
+const exec = promisify(execFile);
+
+export async function cropSprite(path: string, cols: number, rows: number, cellW: number, cellH: number,
+  count = 4, filled = cols * rows, signal?: AbortSignal): Promise<ImageBlob[]> {
   const ffmpeg = resolveFfmpeg();
-  if (!ffmpeg || cols < 1 || rows < 1 || cellW < 1 || cellH < 1) return [];
+  if (!ffmpeg || ![cols, rows, cellW, cellH, filled].every(n => Number.isSafeInteger(n) && n > 0)) return [];
+  const total = Math.min(cols * rows, filled);
+  const wanted = Math.min(total, Math.max(1, Math.min(6, count)));
+  // 先按时间均匀取样。额外保留第 0 格，避免短片或缺索引时漏掉唯一的有效画面。
+  const candidates = new Set<number>();
+  const sample = (n: number) => {
+    for (let i = 0; i < n; i++) candidates.add(Math.floor((i + 0.5) * total / n));
+  };
+  sample(wanted);
+  candidates.add(0);
+  sample(Math.min(total, 8));
   const dir = mkdtempSync(join(tmpdir(), 'coo-sprite-'));
   try {
-    const total = cols * rows;
-    const wanted = Math.max(1, Math.min(6, count));
-    // 伪随机打乱候选格；遇到黑帧/纯色帧就跳过，继续抽下一格，直到凑够或没有候选。
-    let state = 2166136261;
-    for (const ch of `${seed}:${total}:${wanted}`) state = Math.imul(state ^ ch.charCodeAt(0), 16777619) >>> 0;
-    const rng = (): number => {
-      state = (state + 0x6D2B79F5) >>> 0;
-      let t = state;
-      t = Math.imul(t ^ (t >>> 15), t | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-    const candidates = total <= 2
-      ? Array.from({ length: total }, (_, index) => index)
-      : Array.from({ length: total - 2 }, (_, index) => index + 1);
-    for (let i = candidates.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(rng() * (i + 1));
-      [candidates[i], candidates[j]] = [candidates[j]!, candidates[i]!];
-    }
-    const frames: ImageBlob[] = [];
+    const selected = new Map<number, Buffer>();
     for (const cell of candidates) {
-      if (frames.length >= wanted) break;
+      if (selected.size >= wanted || signal?.aborted) break;
       const x = (cell % cols) * cellW;
       const y = Math.floor(cell / cols) * cellH;
-      const out = join(dir, `sprite-${frames.length}.jpg`);
-      const result = spawnSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', path, '-vf', `crop=${cellW}:${cellH}:${x}:${y}`, '-frames:v', '1', '-y', out], { timeout: 20_000, windowsHide: true });
-      if (result.status !== 0 || !usefulFrame(out)) continue;
-      frames.push({ bytes: readFileSync(out), mime: 'image/jpeg', name: `bili-frame-${frames.length + 1}.jpg`, fallbackText: `[B站画面 ${frames.length + 1}]` });
+      const out = join(dir, `sprite-${cell}.jpg`);
+      try {
+        await exec(ffmpeg, ['-nostdin', '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe',
+          '-i', path, '-vf', `crop=${cellW}:${cellH}:${x}:${y}`, '-frames:v', '1', '-y', out],
+        { signal, timeout: 5000, windowsHide: true });
+        if (existsSync(out) && usefulFrame(out)) selected.set(cell, readFileSync(out));
+      } catch { break; } // 解码失败时改从正片取帧。
     }
-    return frames;
-  } catch {
-    return [];
+    return [...selected.entries()].sort(([a], [b]) => a - b).map(([, bytes], i) => ({
+      bytes, mime: 'image/jpeg', name: `bili-frame-${i + 1}.jpg`, fallbackText: `[B站画面 ${i + 1}]`,
+    }));
   } finally {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
   }

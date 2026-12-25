@@ -11,6 +11,9 @@ import { randomUUID } from 'node:crypto';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const REFERER = 'https://www.bilibili.com/';
 
+export class SubtitleMismatch extends Error {}
+type SubtitleTrack = { id: string; lang: string; url: URL };
+
 export interface BiliSearchItem {
   bvid: string;
   title: string;
@@ -624,21 +627,32 @@ export class BiliReadClient {
     return code === 0 ? { ok: true, message: '已发私信' } : { ok: false, message: `B站返回 ${code}：${String(payload.message || '')}` };
   }
 
-  async videoShots(bvid: string): Promise<{ imageUrl: string; cols: number; rows: number; cellW: number; cellH: number }> {
+  async videoShots(bvid: string) {
     const info = await this.info(bvid);
+    if (info.bvid !== bvid || !info.cid) throw new Error('无法核对视频分 P');
     const params = new URLSearchParams({ bvid, cid: String(info.cid), index: '1' });
     const payload = await this.json(`https://api.bilibili.com/x/player/videoshot?${params.toString()}`);
     const data = payload.data && typeof payload.data === 'object' ? payload.data as Record<string, unknown> : {};
     const images = Array.isArray(data.image) ? data.image : [];
     const first = String(images[0] || '');
     if (!first) throw new Error('这条视频没有缩略图网格');
+    const cols = Number(data.img_x_len || 10), rows = Number(data.img_y_len || 10);
+    // index 常以 [0, 0, 5, ...] 开头，第一项是占位。末页空格没有对应时间点。
+    const times = Array.isArray(data.index) ? data.index : [];
+    const filled = times.length - Number(times.length > 1 && times[0] === 0 && times[1] === 0);
     return {
       imageUrl: first.startsWith('//') ? `https:${first}` : first,
-      cols: Number(data.img_x_len || 10),
-      rows: Number(data.img_y_len || 10),
+      cols, rows, cells: Math.min(cols * rows, filled || cols * rows),
       cellW: Number(data.img_x_size || 160),
       cellH: Number(data.img_y_size || 90),
     };
+  }
+
+  async downloadSprite(url: string, signal: AbortSignal): Promise<Uint8Array> {
+    const response = await fetch(url, { headers: { 'user-agent': UA, referer: REFERER },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]) });
+    if (!response.ok) throw new Error('缩略图请求失败 HTTP ' + response.status);
+    return this.readMediaBytes(response, 12 * 1024 * 1024);
   }
 
   async downloadVideo(bvid: string, maxBytes = 40 * 1024 * 1024): Promise<Uint8Array> {
@@ -861,26 +875,54 @@ export class BiliReadClient {
     return list;
   }
 
-  private async subtitleUrl(bvid: string, details?: BiliInfo): Promise<string> {
-    details ??= await this.info(bvid);
-    const key = 'subtitle-url:' + bvid + ':' + details.cid;
+  /** 旧 /player/v2 偶尔返回另一部片的 AI 轨，甚至 BV、CID 和时长都能对上。 */
+  private async playerTrack(info: BiliInfo, by: 'aid' | 'bvid'): Promise<SubtitleTrack | null> {
+    const params = new URLSearchParams({ [by]: String(info[by]), cid: String(info.cid) });
+    const payload = await this.json('https://api.bilibili.com/x/player/wbi/v2?' + params);
+    const data = payload.data as {
+      aid?: number; bvid?: string; cid?: number;
+      subtitle?: { subtitles?: Array<{ id_str?: string; lan?: string; subtitle_url?: string }> };
+    } | undefined;
+    if (data?.bvid !== info.bvid || Number(data.aid) !== info.aid || Number(data.cid) !== info.cid) {
+      throw new SubtitleMismatch('播放器返回的视频编号或分 P 不一致，已忽略字幕');
+    }
+    const rows = data.subtitle?.subtitles ?? [];
+    const track = rows.find(row => row.subtitle_url && row.id_str && row.lan);
+    if (!track?.subtitle_url || !track.id_str || !track.lan) return null;
+    const url = new URL(track.subtitle_url, REFERER);
+    if (url.protocol !== 'https:' || !/\.(?:hdslb|bilibili)\.com$/i.test(url.hostname)) return null;
+    // 字幕 id 超过 JS 安全整数范围，必须按原始字符串比较。
+    return { id: track.id_str, lang: track.lan, url };
+  }
+
+  private async subtitleCandidate(details: BiliInfo): Promise<SubtitleTrack | null> {
+    const key = 'subtitle-candidate:' + details.bvid + ':' + details.aid + ':' + details.cid;
     const cached = this.cache.get(key);
-    if (cached && Date.now() - cached.at < 5 * 60_000) return String(cached.value);
-    const payload = await this.json(`https://api.bilibili.com/x/player/v2?aid=${details.aid}&cid=${details.cid}`);
-    const data = payload.data as { subtitle?: { subtitles?: Array<{ subtitle_url?: string }> } } | undefined;
-    const url = data?.subtitle?.subtitles?.find(row => row.subtitle_url)?.subtitle_url || '';
-    this.cache.set(key, { at: Date.now(), value: url });
-    return url;
+    if (cached && Date.now() - cached.at < 5 * 60_000) return cached.value as SubtitleTrack | null;
+    const track = await this.playerTrack(details, 'aid');
+    this.cache.set(key, { at: Date.now(), value: track });
+    return track;
   }
 
   async hasSubtitleTrack(bvid: string): Promise<boolean> {
-    return Boolean(await this.subtitleUrl(bvid));
+    const info = await this.info(bvid);
+    return info.bvid === bvid && Boolean(await this.subtitleCandidate(info));
   }
 
   async subtitles(bvid: string, details?: BiliInfo): Promise<Array<{ from: number; to: number; text: string }>> {
-    const url = await this.subtitleUrl(bvid, details);
-    if (!url) return [];
-    const response = await this.get(url.startsWith('//') ? `https:${url}` : url);
+    details ??= await this.info(bvid);
+    if (details.bvid !== bvid) throw new SubtitleMismatch('视频编号不一致，已忽略字幕');
+    const first = await this.subtitleCandidate(details);
+    if (!first) return [];
+    const second = await this.playerTrack(details, 'bvid');
+    if (!second || first.id !== second.id || first.lang !== second.lang ||
+        first.url.pathname !== second.url.pathname || first.url.origin !== second.url.origin) {
+      throw new SubtitleMismatch('两次查询的字幕轨不一致，已忽略疑似串片字幕');
+    }
+    const response = await fetch(second.url.href, {
+      headers: { 'user-agent': UA, referer: REFERER }, signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) throw new Error('字幕文件读取失败 HTTP ' + response.status);
     const body = await response.json() as Record<string, unknown>;
     const lines = Array.isArray(body.body) ? body.body : [];
     return lines.map((line) => {
