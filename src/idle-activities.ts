@@ -6,6 +6,7 @@ export type IdleVideoMenu = { discover: IdleVideo[]; rewatch: IdleVideo[] };
 export type WatchInterest = { watchId: string; at: string; title: string; text: string };
 
 export interface IdleOpportunity {
+  selfie?: { take: boolean; saved: string[]; target: {owner:string; account:string} | null };
   id: string;
   at: number;
   videos: IdleVideoMenu;

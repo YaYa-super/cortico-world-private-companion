@@ -7,6 +7,7 @@
 import type { CompanionConfig } from './config.ts';
 import type { Intention } from './cognition.ts';
 import type { WeatherSnapshot } from './weather.ts';
+import { beginRest, recoverRest } from './sleep-debt.ts';
 import { hmToMinutes, inWindow, localParts, minutesToHm, type LocalParts } from './time.ts';
 
 export interface PendingTrigger {
@@ -62,6 +63,12 @@ export interface CompanionState {
   activity: string;
   location: string;
   sleeping: boolean;
+  /** 角色少睡的分钟数，保留小数以免短对话逐轮丢失。 */
+  sleepDebtMinutes: number;
+  sleepInteractionAt?: number;
+  sleepConversationEnd?: number;
+  lastRecoveryDay?: string;
+  restStartedAt?: string;
   agenda: AgendaItem[];
   /** 今天被手动清空过节目单的日期；当天不再自动生成。 */
   agendaClearedDay: string;
@@ -128,6 +135,7 @@ export interface CompanionState {
   /** 事件/状态触发：等待正常主动路径消费；null 表示没有。 */
   pendingTrigger: PendingTrigger | null;
   biliWatchReviews: BiliWatchReview[];
+  workShares: Array<{ workId: string; dueAt: string; reason: string }>;
   /** 已触发过的 key → 时间，做每来源冷却。 */
   triggerSeen: Record<string, string>;
   /** 上一拍的日程 key / 睡眠状态，用于检测“刚开始/刚醒”。 */
@@ -261,6 +269,7 @@ export function createInitialState(now: Date, tz: string, cfg: CompanionConfig):
     activity: sleeping ? '睡觉' : '发呆',
     location: sleeping ? '床' : '屏幕底边',
     sleeping,
+    sleepDebtMinutes: 0,
     agenda: cfg.agendaEnabled ? generateAgenda(p.date) : [],
     agendaClearedDay: '',
     lastConsolidateDay: '',
@@ -300,6 +309,7 @@ export function createInitialState(now: Date, tz: string, cfg: CompanionConfig):
     restUntil: '',
     pendingTrigger: null,
     biliWatchReviews: [],
+    workShares: [],
     triggerSeen: {},
     lastAgendaKey: '',
     lastSleeping: false,
@@ -365,7 +375,7 @@ export interface AdvanceResult {
  * 按真实时间推进状态。原地改 state 并返回它；调用方负责落盘。
  * 自动节目单关闭后，同一天仍执行手工安排，跨天再清空。
  */
-export function advance(state: CompanionState, now: Date, tz: string, cfg: CompanionConfig): AdvanceResult {
+export function advance(state: CompanionState, now: Date, tz: string, cfg: CompanionConfig, latestInput: number | null = null): AdvanceResult {
   const p = localParts(now, tz);
   let changed = false;
   let dayChanged = false;
@@ -387,12 +397,15 @@ export function advance(state: CompanionState, now: Date, tz: string, cfg: Compa
   }
 
   const lastMs = Date.parse(state.updatedAt);
+  if (!(state.sleepDebtMinutes >= 0) || !Number.isFinite(state.sleepDebtMinutes)) state.sleepDebtMinutes = 0;
+  const restMs = recoverRest(state, now, tz, cfg, latestInput);
+  if (restMs > 0) changed = true;
   const fromMs = Math.max(Number.isFinite(lastMs) ? lastMs : now.getTime(), now.getTime() - 12 * 3_600_000);
   const dt = clamp((now.getTime() - fromMs) / 3_600_000, 0, 12);
   const sleeping = isSleeping(p, cfg);
   let sleepHours = 0;
 
-  if (dt > 0.01) {
+  if (dt > 0) {
     // 离线跨夜不能按“现在的睡/醒”一刀切：按 15 分钟一格分别累计睡眠与清醒时长。
     let awakeHours = 0;
     const step = 15 * 60_000;
@@ -403,7 +416,7 @@ export function advance(state: CompanionState, now: Date, tz: string, cfg: Compa
       else awakeHours += (end - t) / 3_600_000;
     }
     const decay = Math.max(0, Number(cfg.energyDecayPerHour) || 0);
-    state.energy = clamp(state.energy + 8 * sleepHours - decay * awakeHours, 0, 100);
+    state.energy = clamp(state.energy + 8 * sleepHours - decay * awakeHours + (8 + decay) * restMs / 3_600_000, 0, 100);
     // 心情缓慢回到基线 55，不因单个事件永久漂移。
     const moodStep = clamp((55 - state.mood) * 0.12 * dt, -4 * dt, 4 * dt);
     state.mood = clamp(state.mood + moodStep, 0, 100);
@@ -415,14 +428,29 @@ export function advance(state: CompanionState, now: Date, tz: string, cfg: Compa
     changed = true;
   }
 
+  // 长夜恢复饱和时仍能感到疲倦，补觉后上限随之恢复，不在每次刷新时重复扣分。
+  state.energy = Math.min(state.energy, 100 - Math.min(30, state.sleepDebtMinutes / 4));
   if (state.sleeping !== sleeping) {
     state.sleeping = sleeping;
     changed = true;
   }
-  const restUntil = Date.parse(state.restUntil ?? '');
-  const resting = Number.isFinite(restUntil) && now.getTime() < restUntil;
+  // 午间空闲可以主动补觉，手工节目单只接受明确的午睡。只从实际开始时记，不补算离线时间。
+  const item = currentItem(state.agenda, p.minutes);
+  const lastTalk = Math.max(latestInput ?? 0, state.sleepConversationEnd ?? 0, Date.parse(state.lastTalkAt ?? '') || 0);
+  if (!sleeping && !state.restUntil && state.sleepDebtMinutes > 0 && state.lastRecoveryDay !== p.date && item
+    && +now - lastTalk >= 10 * 60_000) {
+    const lunch = item.automatic && state.sleepDebtMinutes >= 10 && p.minutes >= 12 * 60 + 45 && p.minutes < 13 * 60 + 30;
+    const plannedNap = !item.automatic && /^(午睡|午休|打盹|补觉|小睡)$/.test(item.title)
+      && p.minutes - (hmToMinutes(item.time) ?? 0) < 5;
+    if (lunch || plannedNap) {
+      const next = upcomingItem(state.agenda, p.minutes);
+      const freeMinutes = next ? (hmToMinutes(next.time) ?? 1440) - p.minutes - (+now % 60_000) / 60_000 : 30;
+      beginRest(state, now, freeMinutes);
+      changed = true;
+    }
+  }
+  const resting = now.getTime() < Date.parse(state.restUntil);
   if (!resting) {
-    const item = currentItem(state.agenda, p.minutes);
     const activity = sleeping ? '睡觉' : item?.title ?? '发呆';
     const location = sleeping ? '床' : item?.place ?? '屏幕底边';
     if (state.activity !== activity || state.location !== location) {
@@ -432,6 +460,7 @@ export function advance(state: CompanionState, now: Date, tz: string, cfg: Compa
     }
     if (state.restUntil) {
       state.restUntil = '';
+      delete state.restStartedAt;
       changed = true;
     }
   }

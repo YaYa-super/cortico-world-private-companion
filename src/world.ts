@@ -2,8 +2,7 @@
  * 「我会永远陪着你」的 Coopanion 实现：角色自己的一天 + 主动开口 + 关系卡 + 日记，
  * 以及一组让模型自己维护这些状态的工具。
  *
- * 与 AstrBot 原插件的差别（详见 README）：这里不接管对话、不碰平台、不做 TTS/生图/识屏，
- * 只管“它自己的生活在动”和“什么时候它想开口”。人格仍由 CONSTITUTION.md 提供。
+ * 人格仍由 CONSTITUTION.md 提供。可选通道和生成服务使用本扩展自己的配置。
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -14,7 +13,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 import type {
-  BlobInput, OutputTap, ToolDef, ToolOutcome, World, WorldHost, WorldWebUiDecl,
+  BlobInput, OutputTap, RunPhase, ToolDef, ToolOutcome, World, WorldHost, WorldWebUiDecl,
 } from 'cortico/core/types.ts';
 import type { WorldContext } from 'cortico/world.ts';
 import { COMPANION_CONFIG_GROUPS, type CompanionConfig } from './config.ts';
@@ -32,12 +31,17 @@ import { computeUtility } from './utility.ts';
 import { deriveUserModel, renderUserModel } from './user-model.ts';
 import { MindLog, type MindType } from './mind.ts';
 import { MEMORY_KINDS, MemoryStore, scopeKey, type MemoryKind, type MemoryRecord } from './memory-store.ts';
-import { isHumanEvent, scopeOfEvent } from './event-filter.ts';
+import { AnniversaryBook } from './anniversaries.ts';
+import { ExpressionBook } from './expressions.ts';
+import { isGroupEvent, isHumanEvent, scopeOfEvent } from './event-filter.ts';
+import { beginRest, noteSleepInteraction } from './sleep-debt.ts';
 import type { MediaRecord } from './channels/media-store.ts';
 import { OneBotChannel } from './channels/onebot.ts';
+import { GroupChat } from './group-chat.ts';
 import { BILI_READONLY_DESIGN } from './channels/bili-read.ts';
 import { BiliLogin } from './channels/bili-login.ts';
 import { transcribeLocal, type SpeechProfile } from './channels/local-asr.ts';
+import { GomokuRoom } from './gomoku.ts';
 import { VisionRuntime, type VisionProfile } from './channels/vision-runtime.ts';
 import { collectLine, readBurnedSubtitles, type Subtitle } from './channels/bili-ocr.ts';
 import { BiliReadClient, SubtitleMismatch, type BiliInfo } from './channels/bili.ts';
@@ -55,6 +59,8 @@ import {
   MAIN_KEY, appendJournal, ensureDir, journalPath, readJournal, readJournalDay, readJson, writeJsonAtomic,
   type JournalEntry, type Profile, type ProfileMap,
 } from './store.ts';
+import { WorkShelf } from './works.ts';
+import { SelfieAlbum } from './selfies.ts';
 import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts, startOfLocalDayMs, threadDueMs } from './time.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
@@ -138,9 +144,15 @@ export class CompanionWorld implements World {
   private state: CompanionState;
   private profiles: ProfileMap = {};
   private dataDir: string;
+  private shelf: WorkShelf;
+  private selfies: SelfieAlbum;
+  private photoReview: { id: string; offer: IdleOpportunity } | null = null;
   private readonly memoryStore: MemoryStore;
+  private readonly anniversaryBook: AnniversaryBook;
+  private readonly expressions: ExpressionBook;
   private readonly mindLog: MindLog;
   private readonly oneBot: OneBotChannel;
+  private readonly groups = new GroupChat();
   private bili: BiliReadClient;
   private mediaQueue: Promise<void> = Promise.resolve();
   private speechJobs = new Map<string, Promise<Subtitle[]>>();
@@ -155,6 +167,8 @@ export class CompanionWorld implements World {
   private readonly biliOwnerUid: string;
   private togetherBvid = '';
   private togetherActive = false;
+  private readonly gomoku: GomokuRoom;
+  private roomTurn = '';
   private lastTogetherFrame = '';
   private lastTogetherMontage = '';
   private lastTogetherMontageAt = '';
@@ -210,6 +224,9 @@ export class CompanionWorld implements World {
     this.ctx = ctx;
     const base = typeof ctx.dataDir === 'string' && ctx.dataDir ? ctx.dataDir : '.';
     this.dataDir = join(base, 'private-companion');
+    this.gomoku = new GomokuRoom(this.dataDir);
+    this.shelf = new WorkShelf(this.dataDir);
+    this.selfies = new SelfieAlbum(this.dataDir, ctx);
     this.oneBot = new OneBotChannel({
       dataDir: this.dataDir,
       getToken: () => ctx.secret?.('COMPANION_ONEBOT_TOKEN') ?? '',
@@ -231,6 +248,8 @@ export class CompanionWorld implements World {
     this.oneBot.onMessage = (message) => this.handleQqMessage(message);
     this.oneBot.loadConfig();
     this.memoryStore = new MemoryStore(join(this.dataDir, 'memory'), undefined, { lock: true });
+    this.anniversaryBook = new AnniversaryBook(this.dataDir);
+    this.expressions = new ExpressionBook(this.dataDir);
     this.mindLog = new MindLog(join(this.dataDir, 'mind.jsonl'), 500);
     this.state = createInitialState(new Date(), this.tz(), this.cfg());
     this.load();
@@ -255,6 +274,8 @@ export class CompanionWorld implements World {
           ...raw,
           agenda: Array.isArray(raw.agenda) ? (raw.agenda as AgendaItem[]) : [],
           biliWatchReviews: Array.isArray(raw.biliWatchReviews) ? raw.biliWatchReviews : [],
+          workShares: Array.isArray(raw.workShares) ? raw.workShares.filter(item =>
+            typeof item?.workId === 'string' && typeof item.reason === 'string' && Number.isFinite(Date.parse(item.dueAt))) : [],
         };
         if (Array.isArray(raw.sentTexts)) {
           this.reconcileLegacyWake();
@@ -351,12 +372,16 @@ export class CompanionWorld implements World {
       if (spec.name.startsWith('bili_') && !this.cfg().biliChannelEnabled) return false;
       if (spec.name === 'companion_screen' && !this.cfg().screenEnabled) return false;
       if (spec.name === 'companion_web' && !this.cfg().webSearchEnabled) return false;
+      if (spec.name === 'companion_work' && !this.writingEnabled()) return false;
+      if (spec.name === 'companion_selfie' && !(this.cfg().selfieEnabled && this.cfg().idleActivitiesEnabled)) return false;
       return true;
     });
     return specs.map((spec) => ({
       name: spec.name,
       description: spec.description,
-      parameters: spec.parameters,
+      parameters: spec.name === 'companion_state'
+        ? this.expressions.parameters(spec.parameters as Record<string, unknown>, () => this.cfg())
+        : spec.parameters,
       tags: spec.tags,
       handler: async (args: Record<string, unknown>) => {
         try {
@@ -371,8 +396,20 @@ export class CompanionWorld implements World {
     }));
   }
 
+  private inGroupTurn(): boolean { return !!this.groups.target; }
+
   private dispatch(name: string, args: Record<string, unknown>): Promise<string | ToolOutcome> {
+    if (this.roomTurn && name !== this.roomTurn) {
+      return Promise.resolve('请只在当前互动房间内回应，其他工具未执行。');
+    }
+    if (this.inGroupTurn()
+      && !['qq_recent', 'onebot_events', 'qq_send', 'qq_reply'].includes(name)) {
+      return Promise.resolve('群聊只可查看或回复当前群。');
+    }
     switch (name) {
+      case 'companion_gomoku':
+        if (args.action !== 'get') this.checkGame();
+        return Promise.resolve(this.gomoku.assistant(args));
       case 'companion_screen':
         return this.toolCompanionScreen();
       case 'companion_web':
@@ -385,6 +422,10 @@ export class CompanionWorld implements World {
         return this.toolProfile(args);
       case 'companion_idle_decide':
         return this.decideIdleActivity(args);
+      case 'companion_work':
+        return this.toolWork(args);
+      case 'companion_selfie':
+        return this.toolSelfie(args);
       case 'companion_journal':
         return this.toolJournal(args);
       case 'companion_proactive':
@@ -486,6 +527,50 @@ export class CompanionWorld implements World {
     }
   }
 
+  // A saved game can outlive the panel. Polling never extends this grace period.
+  private gameEngaged(): boolean {
+    return this.gomoku.active() && Date.now() - this.gomoku.lastActivityAt() < 10 * 60_000;
+  }
+
+  private roomsOnline(): boolean {
+    return !this.stopped && !!(this.host?.pushDeferred || this.host?.pushEvent);
+  }
+
+  private checkGame() {
+    if (this.togetherActive) throw new Error('请先退出一起看');
+  }
+
+  private roomEvent(type: 'companion.gomoku', render: () => {text: string} | null) {
+    const host = this.host;
+    if (!host || !this.roomsOnline()) throw new Error('角色尚未连接');
+    const event = { type, origin: 'external' as const, senderKey: type };
+    const current = () => this.stopped || this.host !== host ? null : render();
+    if (host.pushDeferred) {
+      host.pushDeferred({ ...event, render: current }, { trigger: 'flush' });
+      return;
+    }
+    const body = current();
+    if (body) void host.pushEvent({ ...event, ...body, source: this.id, ts: new Date().toISOString() },
+      { trigger: 'flush' }).catch(() => host.log?.warn('未能投递互动房间消息', type));
+  }
+
+  private async gamePanel(method: string, args: unknown[]) {
+    const input = (args[0] ?? {}) as Record<string, unknown>;
+    if (input.action !== 'get' && input.action !== 'exit') this.checkGame();
+    const state = this.gomoku.invoke(method, args);
+    if (!state) return null;
+    const modelEnabled = this.roomsOnline();
+    if (input.action !== 'get') {
+      const prompt = this.gomoku.takePrompt();
+      if (prompt && modelEnabled) {
+        const rev = state.rev;
+        this.roomEvent('companion.gomoku', () => this.gomoku.snapshot().rev === rev
+          ? { text: prompt } : null);
+      }
+    }
+    return { ...state, name: this.cfg().displayName || '大肥鱼', modelEnabled };
+  }
+
   webUi(): WorldWebUiDecl {
     const cfg = this.cfg();
     const state = this.state;
@@ -558,8 +643,9 @@ export class CompanionWorld implements World {
         {
           id: 'life',
           title: '生活与记忆',
-          description: '记忆的可视化观察窗：此刻、星图、概览/最近、全库搜索、合并摘要、关系。只读。',
+          description: '查看此刻、书架、日记和记忆，管理互动纪念日。',
         },
+        { id: 'gomoku', title: '五子棋', description: '选先手、轮流落子，边下边聊。离开后可以回来续局。' },
         ...(cfg.qqChannelEnabled ? [{
           id: 'qq',
           title: 'QQ',
@@ -573,6 +659,8 @@ export class CompanionWorld implements World {
         { id: 'settings', title: '配置', description: '按生活场景浏览和搜索配置。' },
       ],
       invoke: (panel, method, args) => {
+        if (panel === 'gomoku') return this.gamePanel(method, args ?? []);
+        if (panel === 'settings' && method === 'selfieKey') return this.selfieKey(args?.[0]);
         if (panel === 'settings' && method === 'fields') {
           const cfg = this.cfg();
           return COMPANION_CONFIG_GROUPS.flatMap((group) => Object.entries(group.schema.properties).map(([path, schema]) => {
@@ -587,6 +675,7 @@ export class CompanionWorld implements World {
           for (const change of changes) {
             const values = change?.values && typeof change.values === 'object' ? change.values : {};
             for (const [path, value] of Object.entries(values)) {
+              if (!COMPANION_CONFIG_GROUPS.some(group => Object.hasOwn(group.schema.properties,path))) continue;
               const key = path.startsWith('worlds.companion.') ? path.slice('worlds.companion.'.length) : '';
               if (!key) continue;
               (patch as Record<string, unknown>)[key] = value;
@@ -595,6 +684,7 @@ export class CompanionWorld implements World {
           }
           if (!count) return { saved: 0 };
           this.ctx.persist(patch);
+          if (this.cfg().selfieEnabled || this.selfies.hasPending()) this.selfies.due(new Date(), this.selfieAccount());
           return { saved: count };
         }
         if (panel === 'qq') {
@@ -836,6 +926,29 @@ export class CompanionWorld implements World {
     if (panel !== 'memory' && panel !== 'life') throw new Error(`未知面板：${panel}`);
     const list = Array.isArray(args) ? args : [];
     const store = this.memoryStore;
+    if (method === 'works') return this.shelf.list();
+    if (method === 'selfies') return this.selfies.list();
+    if (method === 'selfieImage') return this.selfies.image(list[0]);
+    if (method === 'selfieUpdate') {
+      if (store.error) throw new Error(store.error);
+      return this.selfies.update(list[0]);
+    }
+    if (method === 'work') return this.shelf.detail(list[0]);
+    if (method === 'expressions') return this.expressions.panel(store.recentEvents(30 * 24, 10_000), this.cfg(), this.tz());
+    if (method === 'expressionScan' || method === 'expressionUpdate') {
+      if (store.error) throw new Error(store.error);
+      if (method === 'expressionScan') return this.expressions.scan(store.recentEvents(30 * 24, 10_000), this.cfg());
+      this.expressions.update(list[0], this.cfg());
+      return true;
+    }
+    if (method === 'anniversaries') return this.anniversaryBook.list();
+    if (method === 'anniversaryUpdate') {
+      if (store.error) throw new Error(store.error);
+      const today = localParts(new Date(), this.tz()).date;
+      this.anniversaryBook.update(list[0], today);
+      this.discardStaleAnniversary(today);
+      return true;
+    }
     if (method === 'overview') {
       const stats = store.stats();
       const records = store.entries();
@@ -925,6 +1038,7 @@ export class CompanionWorld implements World {
 
       return {
         name: this.cfg().displayName || '大肥鱼',
+        sleepDebtMinutes: Math.round(this.state.sleepDebtMinutes ?? 0),
         journal,
         journalDay,
         now: {
@@ -1145,6 +1259,9 @@ export class CompanionWorld implements World {
 
   async start(host: WorldHost): Promise<void> {
     this.host = host;
+    this.expressions.reset(host.store);
+    this.groups.reset(host.store);
+    this.roomTurn = '';
     this.lastUserCursor = null;
     this.lastUserAt = null;
     if (this.visionAbort.signal.aborted) {
@@ -1189,6 +1306,7 @@ export class CompanionWorld implements World {
     this.biliLogin.cancel();
     this.stopped = true;
     this.visionAbort.abort();
+    this.photoReview = null;
     await this.visionRuntime.stop();
     await Promise.allSettled(this.speechJobs.values());
     this.idleOpportunity = null;
@@ -1202,7 +1320,15 @@ export class CompanionWorld implements World {
     this.qqChannelRunning = false;
     await this.together.close().catch((error) => this.host?.log.warn('[companion] 一起看关闭失败', String(error)));
     this.memoryStore.close();
+    this.expressions.reset();
+    this.groups.reset();
     this.host = null;
+  }
+
+  onRunPhase(phase: RunPhase): void {
+    if (this.ctx.cfg.qqChannelEnabled || this.inGroupTurn() || this.roomTurn) this.groups.phase(phase, this.host?.store);
+    if (phase.state === 'idle' || phase.state === 'handoff') this.roomTurn = '';
+    this.expressions.phase(phase, this.host?.store, this.ctx.cfg);
   }
 
   /** 接收主 session 的输出增量，用回执区分“唤醒”与“真的说了”。 */
@@ -1232,6 +1358,17 @@ export class CompanionWorld implements World {
     events: ReadonlyArray<{ type: string; source: string; cursor?: number; contextDelivery?: string; meta?: Record<string, unknown> }>,
     outcome: 'delivered' | 'discarded',
   ): void {
+    for (const event of events) {
+      // 延迟渲染的房间事件可能晚于 delivering 阶段的游标检查。
+      if (outcome === 'delivered' && event.source === this.id && event.contextDelivery !== 'archive-only'
+        && event.type === 'companion.gomoku') {
+        this.groups.privateRoomDelivered();
+        this.roomTurn = 'companion_gomoku';
+      }
+      if (event.source !== this.id || event.meta?.companionGroupId == null) continue;
+      this.groups.settled(event.meta.companionGroupId, outcome === 'delivered' && event.contextDelivery !== 'archive-only',
+        event.meta.companionGroupAccount);
+    }
     const wake = events.find((event) => event.type === 'companion.proactive' && event.source === this.id);
     if (!wake) return;
     // 主人消息与唤醒同批时，保守按回复处理，不计入主动打扰。
@@ -1279,15 +1416,24 @@ export class CompanionWorld implements World {
 
   /** 一轮对话结束：先结算 proactive 回执，再记“刚说过话”。 */
   onTurnEnded(context?: { kind: 'response-incomplete' }): void {
+    this.groups.end();
+    this.roomTurn = '';
     const now = new Date();
     const settledWake = this.finalizeWake(now, context?.kind);
     if (settledWake) this.save(true);
     const lastUser = this.probeLastUser(now.getTime());
     // musing/consolidate 这类内部 turn 不代表“刚聊完”，不能把主动开口一直往后推。
     if (!lastUser || now.getTime() - lastUser > 10 * 60_000) return;
-    if (Date.parse(this.state.lastTalkAt ?? '') >= lastUser) return;
-    this.state.lastTalkAt = new Date(lastUser).toISOString();
-    this.state.proactiveDueAt = null;
+    if (lastUser <= (this.state.sleepInteractionAt ?? 0)) return;
+    const cfg = this.cfg();
+    if (this.state.restUntil || this.state.sleeping || isSleeping(localParts(now, this.tz()), cfg)) {
+      advance(this.state, now, this.tz(), cfg, lastUser);
+    }
+    noteSleepInteraction(this.state, lastUser, now, this.tz(), cfg);
+    if (!(Date.parse(this.state.lastTalkAt ?? '') >= lastUser)) {
+      this.state.lastTalkAt = new Date(lastUser).toISOString();
+      this.state.proactiveDueAt = null;
+    }
     this.save(true);
   }
 
@@ -1306,8 +1452,10 @@ export class CompanionWorld implements World {
     blobs?: BlobInput[],
     threadId?: string,
     watchId?: string,
+    groupId?: string,
   ): Promise<{ cursor: number; delivered: boolean } | null> {
     if (!this.host) return null;
+    if (groupId) this.groups.queued();
     try {
       const env = await this.host.pushEvent({
         type,
@@ -1317,6 +1465,7 @@ export class CompanionWorld implements World {
         text,
         ...(type === 'companion.proactive' ? { meta: {
           companionWake: this.wakeReason,
+          ...(groupId ? { companionGroupId: groupId, companionGroupAccount: this.oneBot.status().selfId } : {}),
           ...(threadId ? { companionThreadId: threadId } : {}),
           ...(watchId ? { companionWatchId: watchId } : {}),
         } } : {}),
@@ -1324,8 +1473,10 @@ export class CompanionWorld implements World {
       }, { trigger });
       const delivery = (env as { contextDelivery?: string }).contextDelivery;
       const delivered = !delivery || delivery === 'deliver';
+      if (groupId && !delivered) this.groups.discarded();
       return { cursor: env.cursor, delivered };
     } catch (error) {
+      if (groupId) this.groups.discarded();
       this.host.log.warn('[companion] 推送失败', String(error));
       this.mind('error', `推送失败：${type}`, { event: type });
       return null;
@@ -1335,7 +1486,8 @@ export class CompanionWorld implements World {
   /** 只推进状态，不推送任何事件（前缀组装会调用它）。 */
   private refreshState(): void {
     const now = new Date();
-    advance(this.state, now, this.tz(), this.cfg());
+    const lastUser = this.state.restUntil || this.state.sleepDebtMinutes >= 10 ? this.probeLastUser(+now) : null;
+    advance(this.state, now, this.tz(), this.cfg(), lastUser);
     // 精力/心情是连续量，changed 只看 tick 级差值会永远为 false；按 20s 节流照常落盘。
     this.save(false);
   }
@@ -1501,6 +1653,23 @@ export class CompanionWorld implements World {
     }
   }
 
+  private currentAnniversary(today: string) {
+    if (!this.cfg().memoryEnabled || this.memoryStore.error) return null;
+    return this.anniversaryBook.candidate(today, this.tz(), this.memoryStore.lastHumanEvent(120), this.memoryStore.entries());
+  }
+
+  /** 由头可能在等待期间跨天、被修正或换了聊天对象。 */
+  private discardStaleAnniversary(today: string) {
+    const pending = this.state.pendingTrigger;
+    if (!pending?.key.startsWith('anniversary:')) return false;
+    const current = this.currentAnniversary(today);
+    if (pending.key === current?.key && pending.reason === current.reason) return false;
+    this.state.pendingTrigger = null;
+    this.state.proactiveDueAt = null;
+    this.save(true);
+    return true;
+  }
+
   /**
    * 事件/状态触发：主动不再靠计时器，由生活/身体/话头变化驱动。
    * 由正常 proactive 的候选评分/复核决定说不说。
@@ -1515,10 +1684,17 @@ export class CompanionWorld implements World {
     // 先推进基线，即使关闭/有 pending trigger 也不能漏掉日程/睡眠变化。
     this.state.lastAgendaKey = agendaKey;
     this.state.lastSleeping = this.state.sleeping;
+    this.cancelDisabledShares();
+    if (this.state.workShares.length) {
+      this.state.workShares = this.state.workShares.filter(item =>
+        now.getTime() - Date.parse(item.dueAt) < 12 * 3_600_000);
+    }
     if (!cfg.proactiveEnabled) {
       this.state.pendingTrigger = null;
       return;
     }
+    // 短暂打盹期间保留已有候选和预约，不消耗新的由头。
+    if (this.gameEngaged() || Date.parse(this.state.restUntil) > now.getTime()) return;
     // 会直接丢弃候选的时段，等解除再挑约定，避免到期时刻先耗掉六小时冷却。
     const paused = this.state.cognitionUnanswered >= 2 || this.state.sleeping || inWindow(p.minutes, cfg.quietStart, cfg.quietEnd);
     let pending = this.state.pendingTrigger;
@@ -1608,7 +1784,8 @@ export class CompanionWorld implements World {
     if (prevSleeping && !this.state.sleeping) {
       push('wake', '刚醒过来，还有点没缓过来。', 'body', 0.7);
     }
-    if (this.state.energy < 25) {
+    // 欠睡一小时后在低能量时早些休息，仍走原本只打盹、不发言的分支。
+    if (this.state.energy < (this.state.sleepDebtMinutes >= 60 ? 35 : 25)) {
       push('body:low-energy', '有点撑不住了，想缩一会儿。', 'body', 0.8);
     }
     if (this.state.mood < 35) {
@@ -1622,18 +1799,9 @@ export class CompanionWorld implements World {
       const safe = String(holiday).replace(/[\u0000-\u001f]/g, '').slice(0, 20);
       if (safe) push(`holiday:${p.date}`, `今天是${safe}。`, 'social', 0.82);
     }
-    const todayMonthDay = p.date.slice(5);
-    const year = Number(p.date.slice(0, 4));
-    const anniversaries = paused ? [] : this.memoryStore.entries()
-      .filter((record) => record.kind === 'episode' && !record.archived
-        && record.importance >= 0.6
-        && !record.tags.includes('legacy-chat') && !record.tags.includes('recap')
-        && formatLocal(record.ts, this.tz()).slice(5, 10) === todayMonthDay
-        && Number(formatLocal(record.ts, this.tz()).slice(0, 4)) < year)
-      .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))
-      .slice(0, 2);
-    for (const record of anniversaries) {
-      push(`anniversary:${record.id}:${p.date}`, `去年的今天：${record.text.slice(0, 60)}`, 'memory', 0.85, undefined);
+    if (!paused && !Object.keys(seen).some(key => key.startsWith('anniversary:') && key.endsWith(':' + p.date))) {
+      const day = this.currentAnniversary(p.date);
+      if (day) push(day.key, day.reason, 'memory', 0.85);
     }
     const lastUser = this.probeLastUser(now.getTime());
     if (lastUser !== null && now.getTime() - lastUser > 6 * 3_600_000
@@ -1658,13 +1826,22 @@ export class CompanionWorld implements World {
       push(`time:evening:${p.date}`, '天黑了，想在睡之前跟他说句话。', 'social', 0.6);
     }
 
+    if (!paused) {
+      for (const item of this.state.workShares) {
+        if (Date.parse(item.dueAt) <= now.getTime()) push('work:' + item.workId, item.reason, 'creative', 0.74);
+      }
+    }
     if (!out.length) return;
     out.sort((a, b) => b.salience - a.salience);
+    if (out[0].source === 'creative') {
+      this.state.workShares = this.state.workShares.filter(item => 'work:' + item.workId !== out[0].key);
+    }
     queue(out[0]);
   }
 
   /** 背景念头：便宜的评估，不调用模型；shadow 只记，act 允许写日记/休息。 */
   private scheduleCognition(now: Date): void {
+    if (this.gameEngaged()) return;
     const cfg = this.cfg();
     const mode = cfg.cognitionMode;
     if (!mode || mode === 'off') return;
@@ -1673,7 +1850,7 @@ export class CompanionWorld implements World {
     if (Number.isFinite(last) && now.getTime() - last < interval) return;
     this.state.lastCognitionAt = now.toISOString();
     this.save(true);
-    if (this.state.sleeping) return;
+    if (this.state.sleeping || Date.parse(this.state.restUntil) > now.getTime()) return;
 
     const p = localParts(now, this.tz());
     const threadDay = this.state.threadDay ?? {};
@@ -1779,6 +1956,8 @@ export class CompanionWorld implements World {
 
   /** 处理到期意图。只有明确开启发送的联系意图才进入主动复核。 */
   private async processIntentions(now: Date): Promise<void> {
+    if (this.gameEngaged()) return;
+    if (Date.parse(this.state.restUntil) > now.getTime()) return;
     const intentions = this.state.intentions ?? [];
     if (!intentions.length) return;
     const p = localParts(now, this.tz());
@@ -1827,9 +2006,7 @@ export class CompanionWorld implements World {
         intention.status = 'done';
         changed = true;
       } else if (intention.action === 'rest') {
-        this.state.activity = '打盹';
-        this.state.location = '床';
-        this.state.restUntil = new Date(now.getTime() + 30 * 60_000).toISOString();
+        beginRest(this.state, now);
         this.mind('action', '按意图去休息了', { intentionId: intention.id });
         intention.status = 'done';
         changed = true;
@@ -2127,7 +2304,7 @@ export class CompanionWorld implements World {
   }
 
   /** 只在原本就要唤醒时请角色复核，不额外发起模型调用。 */
-  private async pushContact(text: string, now: Date, threadId?: string, watch?: CompanionState['biliWatchReviews'][number]) {
+  private async pushContact(text: string, now: Date, threadId?: string, watch?: CompanionState['biliWatchReviews'][number], groupId?: string) {
     if (threadId) {
       const thread = this.memoryStore.openThreads(0).find(item => item.id === threadId);
       if (!thread || this.isDistantPromise(thread, now)) return null;
@@ -2138,7 +2315,8 @@ export class CompanionWorld implements World {
       }
     }
     if (watch) text += NL + `本次观看编号 ${watch.id}，视频 ${watch.bvid}。编号只供内部核对，别念给对方。`;
-    return this.push('companion.proactive', text, 'flush', undefined, threadId, watch?.id);
+    if (groupId) text += NL + '只用 qq_recent 查看当前群的公开求助。已经有人回答或话题已过就保持安静。需要回复时只用 qq_reply 回原群，别提及私聊。';
+    return this.push('companion.proactive', text, 'flush', undefined, threadId, watch?.id, groupId);
   }
 
   private settleThread(id: string, spoken: boolean, now: Date): void {
@@ -2332,6 +2510,18 @@ export class CompanionWorld implements World {
     return this.weekKey(date);
   }
 
+  private collectAnniversaries(): number {
+    if (!this.cfg().memoryEnabled || this.memoryStore.error) return 0;
+    try {
+      const added = this.anniversaryBook.collect(this.memoryStore.recentEvents(30 * 24, 10_000), this.tz());
+      if (added) this.mind('memory', '从私聊整理互动纪念日', { count: added });
+      return added;
+    } catch (error) {
+      this.host?.log.warn('[companion] 纪念日整理失败', String(error));
+      return 0;
+    }
+  }
+
   private async runConsolidation(p: LocalParts): Promise<void> {
     if (this.state.consolidateTriesDay !== p.date) {
       this.state.consolidateTriesDay = p.date;
@@ -2353,6 +2543,15 @@ export class CompanionWorld implements World {
       if (merged) {
         this.host?.log.info('[companion] 合并相似经历', merged);
         this.mind('memory', `合并 ${merged} 簇相似经历`);
+      }
+    }
+    this.collectAnniversaries();
+    if (this.expressions.enabled(this.cfg()) && !this.memoryStore.error) {
+      try {
+        const added = this.expressions.scan(this.memoryStore.recentEvents(30 * 24, 10_000), this.cfg());
+        if (added) this.mind('memory', '整理出待确认的表达习惯', { count: added });
+      } catch (error) {
+        this.host?.log.warn('[companion] 表达整理失败', String(error));
       }
     }
     const plan = this.consolidatePlanText();
@@ -2451,7 +2650,6 @@ export class CompanionWorld implements World {
     if (action === 'plan') return this.consolidatePlanText();
     if (action !== 'apply') return this.fail('action 只有 plan / apply。');
     const raw = Array.isArray(args.records) ? args.records : [];
-    if (!raw.length) return '没有提交记录；这次整理不写入。';
     if (raw.length > 6) return this.fail('一次最多提交 6 条。');
     const prepared: Array<{ kind: MemoryKind; text: string; details?: Record<string, unknown>; importance?: number }> = [];
     for (const item of raw) {
@@ -2471,6 +2669,9 @@ export class CompanionWorld implements World {
         importance: typeof record.importance === 'number' ? record.importance : 0.6,
       });
     }
+    const count = this.collectAnniversaries();
+    const summary = count ? '另从原始私聊整理出 ' + count + ' 条互动纪念日。' : '';
+    if (!raw.length) return '没有提交记忆记录。' + summary;
     let added = 0;
     for (const record of prepared) {
       const result = this.memoryStore.add({
@@ -2484,13 +2685,19 @@ export class CompanionWorld implements World {
       if (result.added) added += 1;
     }
     if (added) this.mind('memory', `夜间整理写入 ${added} 条`);
-    return `整理完成：提交 ${prepared.length} 条，新增 ${added} 条。`;
+    return `整理完成：提交 ${prepared.length} 条，新增 ${added} 条。` + summary;
   }
 
   private async maybeProactive(now: Date): Promise<boolean> {
-    if (this.proactiveInFlight) return false;
+    if (this.gameEngaged()) return false;
+    if (this.proactiveInFlight || Date.parse(this.state.restUntil) > now.getTime()) return false;
     this.proactiveInFlight = true;
     try {
+      if (this.selfies.hasPending() && !this.memoryStore.error) {
+        const photo = this.selfies.due(now, this.selfieAccount());
+        if (photo && !this.state.pendingTrigger && !this.wakeTracking && this.state.cognitionUnanswered < 2
+          && await this.offerSelfieShare(photo, now)) return true;
+      }
       if (this.state.cognitionUnanswered < 2) {
         if (await this.maybeIdleScreenProbe(now)) return true;
         if (!this.state.pendingTrigger && await this.maybeHeartbeat(now)) return true;
@@ -2589,7 +2796,9 @@ export class CompanionWorld implements World {
   }
 
   private async maybeProactiveInner(now: Date): Promise<boolean> {
+    if (this.gameEngaged()) return false;
     const cfg = this.cfg();
+    if (this.cancelDisabledShares()) return false;
     if (!this.host || !cfg.proactiveEnabled) return false;
     const p = localParts(now, this.tz());
     if (this.state.proactiveDay !== p.date) {
@@ -2612,7 +2821,18 @@ export class CompanionWorld implements World {
       at: watchReview.dueAt ?? watchReview.at,
     } : pending;
     if (!trigger) return false;
+    if (this.discardStaleAnniversary(p.date)) return false;
     const at = Date.parse(trigger.at);
+    const group = trigger.source === 'qq' ? /^qq:group:(\d+):(-?\d+)$/.exec(trigger.key) : null;
+    if (trigger.source === 'qq') {
+      const original = group && this.oneBot.findMessage(group[2], group[1]);
+      if (!cfg.qqChannelEnabled || !original || !this.oneBot.accepts(original) || now.getTime() - at > 5 * 60_000) {
+        this.state.pendingTrigger = null;
+        this.state.proactiveDueAt = null;
+        this.save(true);
+        return false;
+      }
+    }
     if (!watchReview && (!Number.isFinite(at) || now.getTime() - at > 2 * 3_600_000)) {
       this.state.pendingTrigger = null;
       this.state.proactiveDueAt = null;
@@ -2651,9 +2871,7 @@ export class CompanionWorld implements World {
     const reason = trigger.source === 'qq' ? 'QQ 群里有新消息' : trigger.reason;
     // 身体触发是“她自己的事”，不该被社交打扰成本拦住：低精力直接去休息。
     if (trigger.key === 'body:low-energy') {
-      this.state.activity = '打盹';
-      this.state.location = '床';
-      this.state.restUntil = new Date(now.getTime() + 30 * 60_000).toISOString();
+      beginRest(this.state, now);
       this.mind('action', '精力太低，先去休息而不是找人', { action: 'rest', trigger: trigger.key });
       this.state.pendingTrigger = null;
       this.state.proactiveDueAt = null;
@@ -2753,7 +2971,7 @@ export class CompanionWorld implements World {
     });
     this.wakeReason = reason;
     if (watchReview) watchReview.offeredAt = now.toISOString();
-    const pushed = await this.pushContact(text, now, trigger.threadId, watchReview);
+    const pushed = await this.pushContact(text, now, trigger.threadId, watchReview, group?.[1]);
     if (!pushed?.delivered) {
       if (watchReview) {
         delete watchReview.offeredAt;
@@ -2876,6 +3094,7 @@ export class CompanionWorld implements World {
       `现在 ${p.date} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')} ${p.weekday}`,
       `精力 ${Math.round(this.state.energy)}/100，心情${moodLabel(this.state.mood)}，在${this.state.location}，正在${this.state.activity}`,
     ];
+    if (this.state.sleepDebtMinutes >= 1) bits.push(`你自己还欠约 ${Math.round(this.state.sleepDebtMinutes)} 分钟睡眠，空闲时可以补觉`);
     if (cur) bits.push(`当前日程：${agendaLine(cur)}`);
     if (next) bits.push(`下一件：${agendaLine(next)}`);
     return `${bits.join('；')}。`;
@@ -2928,19 +3147,27 @@ export class CompanionWorld implements World {
 
   private async handleQqMessage(message: {
     at: string; nickname: string; text: string; mentions?: string[]; messageType: 'private' | 'group';
+    selfId?: string; replyTo?: string; replyUserId?: string;
     userId: string; groupId: string; messageId: string; imageFiles: string[]; imageKeys: string[];
     files: string[]; voices: string[]; filePaths: string[]; voicePaths: string[]; quote: string; voiceText?: string;
   }): Promise<void> {
     if (!this.cfg().qqChannelEnabled) return;
-    const selfId = this.oneBot.status().selfId;
+    const selfId = this.oneBot.status().selfId || message.selfId || '';
     if (selfId && message.userId === selfId) return;
-    if (message.voicePaths?.length && this.cfg().qqTranscribeVoice) {
+    const group = message.messageType === 'group';
+    const route = group ? this.groups.admit(message, selfId) : 'direct';
+    if (route === 'drop') return;
+    const wake = route === 'direct';
+    if (this.state.pendingTrigger?.source === 'qq' && (wake ||
+      (group && message.replyTo && this.state.pendingTrigger.key === 'qq:group:' + message.groupId + ':' + message.replyTo))) {
+      this.state.pendingTrigger = null;
+      this.state.proactiveDueAt = null;
+    }
+    if (wake && message.voicePaths?.length && this.cfg().qqTranscribeVoice) {
       const heard = await this.voice.transcribe(message.voicePaths[0]!);
       message.voiceText = heard.text || '';
       if (heard.error) this.mind('error', `语音转写失败：${heard.error}`, { kind: 'stt' });
     }
-    const mentioned = Boolean(selfId && message.mentions?.includes(selfId));
-    const wake = message.messageType === 'private' || mentioned;
     if (wake) {
       const at = Date.parse(message.at);
       if (at <= Date.now() && at > 0) {
@@ -2955,7 +3182,7 @@ export class CompanionWorld implements World {
     const peer = message.messageType === 'group' ? message.groupId : message.userId;
     const imageNotes: string[] = [];
     const imageBlobs: Array<{ bytes: Uint8Array; mime: string; name: string; fallbackText: string }> = [];
-    for (const key of message.imageKeys) {
+    for (const key of wake ? message.imageKeys : []) {
       const record = this.oneBot.mediaGet(key);
       if (!record) { imageNotes.push(key.slice(0, 8)); continue; }
       const meaning = await this.localMediaMeaning(record);
@@ -2965,8 +3192,8 @@ export class CompanionWorld implements World {
       if (!bytes) { imageNotes.push(key.slice(0, 8)); continue; }
       const ext = record.mime.split('/')[1] || 'img';
       imageBlobs.push({ bytes, mime: record.mime, name: `qq-image-${key.slice(0, 8)}.${ext}`, fallbackText: `[图片 ${key.slice(0, 8)}]` });
-      this.oneBot.mediaMarkSeen(record);
-      imageNotes.push(`${key.slice(0, 8)}（看完先 qq_media_note 记含义）`);
+      if (!group) this.oneBot.mediaMarkSeen(record);
+      imageNotes.push(key.slice(0, 8) + (group ? '' : '（看完先 qq_media_note 记含义）'));
     }
     const imageInfo = imageNotes.join(', ');
     const extras = [
@@ -2976,9 +3203,10 @@ export class CompanionWorld implements World {
       message.voicePaths?.length ? `（语音 ${message.voicePaths.length}${message.voiceText ? `，转写：${message.voiceText}` : '，未识别'}）` : '',
     ].filter(Boolean).join('');
     const spoken = message.text || message.voiceText || '';
-    const text = `[QQ ${kind}] ${message.nickname}：${spoken || '[空消息]'}${extras}`;
-    if (message.messageType === 'group' && !mentioned && !this.state.pendingTrigger) {
-      // 群里没有点她：不直接唤醒主 session，交给 utility 决定要不要接一句。
+    const target = group && wake ? `群号 ${message.groupId} 消息号 ${message.messageId}（只在本群回复） ` : '';
+    const text = `[QQ ${kind}] ${target}${message.nickname}：${spoken || '[空消息]'}${extras}`;
+    if (route === 'question' && this.cfg().proactiveEnabled && !this.state.pendingTrigger) {
+      // 只有明确公开求助可成为弱候选。内部提示不带成员名和群聊原文。
       const at = message.at;
       const key = `qq:group:${message.groupId}:${message.messageId}`;
       this.state.pendingTrigger = {
@@ -2997,24 +3225,30 @@ export class CompanionWorld implements World {
       this.mind('trigger', 'QQ 群里有新消息', { trigger: key, source: 'qq', salience: 0.55 });
     }
     if (this.host) {
-      // 私聊/被 @：直接交给主 session；普通群聊只归档，由 utility 的 pendingTrigger 决定。
+      // 宿主只把 source 与 World id 相同的事件通知给 onEventsSettled，群消息需随实际投递绑定目标。
+      const bindGroup = group && wake;
+      if (bindGroup) this.groups.queued();
       void this.host.pushEvent({
         type: 'qq.message',
         ts: message.at,
-        source: 'qq',
+        source: bindGroup ? this.id : 'qq',
         origin: 'external',
         senderKey: message.userId,
         text,
         meta: {
           kind: 'qq.message', messageType: message.messageType, groupId: message.groupId,
+          ...(bindGroup ? { companionGroupId: message.groupId, companionGroupAccount: selfId } : {}),
           userId: message.userId, messageId: message.messageId, imageKeys: message.imageKeys,
           quote: message.quote,
         },
         ...(imageBlobs.length ? { blobs: imageBlobs } : {}),
-      }, { trigger: wake ? 'flush' : 'piggyback', deliver: wake }).catch((error) => {
+      }, { trigger: wake ? 'flush' : 'piggyback', deliver: wake }).then(e => {
+        if (bindGroup && e?.contextDelivery === 'archive-only') this.groups.discarded();
+      }).catch((error) => {
+        if (bindGroup) this.groups.discarded();
         this.host?.log.warn('[companion] QQ 事件投递失败', String(error));
       });
-    } else if (this.cfg().memoryEnabled && this.cfg().memoryCapture && !this.memoryStore.error) {
+    } else if (!group && this.cfg().memoryEnabled && this.cfg().memoryCapture && !this.memoryStore.error) {
       // 没有 host（单测/离线）时至少保留原始事件；有 host 时 captureIncoming 会统一写入，避免重复。
       this.memoryStore.appendEvent({ text, ts: message.at, source: 'qq', scope: `qq:${message.messageType}:${peer}` });
     }
@@ -3045,6 +3279,7 @@ export class CompanionWorld implements World {
   }
 
   private async togetherOpen(input: string): Promise<Record<string, unknown>> {
+    if (this.gameEngaged()) throw new Error('请先退出棋局');
     const value = input.trim();
     let url = value || 'https://www.bilibili.com/';
     let bvid = '';
@@ -3723,6 +3958,7 @@ export class CompanionWorld implements World {
   }
 
   private idleContext(now: Date) {
+    if (this.gameEngaged()) return null;
     if (!this.host || this.stopped || !this.cfg().idleActivitiesEnabled || this.state.sleeping
       || this.togetherActive || this.state.energy < 35 || Date.parse(this.state.restUntil) > now.getTime()) return null;
     const p = localParts(now, this.tz());
@@ -3802,10 +4038,14 @@ export class CompanionWorld implements World {
       delete latest.watchInterest;
       const watchInterests = modes.length ? latest.watchInterests : [];
       const offer: IdleOpportunity = { id: randomUUID(), at: now.getTime(), videos, modes, account, qqAccount, watchInterests };
+      const selfieMenu = this.selfieMenu(offer, p.date);
       this.idleOpportunity = offer;
       writeJsonAtomic(this.idleHistoryFile(), { ...latest, at: offer.at, day: p.date, cues: [...cues, cue].slice(-40) });
       const text = [
         '【自己的空闲】用 companion_idle_decide 选择一次。活动编号 ' + offer.id,
+        this.writingEnabled() ? '想创作时改用 companion_work，沿用本次编号。可以开篇、续写、修稿、搁置、恢复或完结。list 翻书架、read 读一章不消耗机会。想分享时才写 share_note，也可以改天再决定。' : '',
+        this.writingEnabled() ? this.shelf.prompt() : '',
+        selfieMenu,
         period + '，日程或手头的事：' + activity + '。心情' + mood + '，精力 ' + this.state.energy + '。',
         '想想自己现在想做什么。兴趣、刚忙完、单纯想逛逛都可以，不必和主人聊过。不想做就选 skip。决定和理由留在工具里，同批有主人消息照常回应。',
         'journal：可先用 companion_journal 的 today 查看今天写过什么，再附 text 写一笔生活手记。接得上的事可以追记。正文最多 400 字。',
@@ -3823,6 +4063,161 @@ export class CompanionWorld implements World {
         origin: 'external', senderKey: 'companion.self', text, meta: { opportunity: offer.id } }, { trigger: 'debounce' });
       if (event.contextDelivery && event.contextDelivery !== 'deliver') this.idleOpportunity = null;
     } finally { this.preparingIdle = false; }
+  }
+
+  private async selfieKey(input?: unknown) {
+    return this.selfies.credential(input);
+  }
+
+  private selfieAccount(): string {
+    if (!this.cfg().qqChannelEnabled) return '';
+    const status = this.oneBot.status();
+    return status.state === 'online' ? status.selfId || '' : '';
+  }
+
+  private selfieMenu(offer: IdleOpportunity, day: string): string {
+    if (!this.cfg().selfieEnabled || this.memoryStore.error) return '';
+    const take = this.selfies.canTake(day);
+    const target = this.selfies.target(this.selfieAccount());
+    const saved = target ? this.selfies.saved() : [];
+    if (!take && !saved.length) return '';
+    offer.selfie = { take, saved:saved.map(p => p.id), target };
+    return [
+      '想拍或分享自拍时改用 companion_selfie，沿用活动编号。',
+      take ? 'take 只填自己的动作、表情和构图。生成后可 keep 私存或 discard 放弃。' : '今天没有新的拍摄机会。',
+      target ? '愿意给主人看才用 share 预约私发，可延后。' : '本次只可私存，不要发图。',
+      saved.length ? '可另选一张已存自拍分享，以下为构图资料：' + JSON.stringify(saved) : '',
+    ].join('');
+  }
+
+  private async toolSelfie(args: Record<string, unknown>): Promise<string | ToolOutcome> {
+    const now = new Date();
+    const review = this.photoReview?.offer.id === args.opportunity ? this.photoReview : null;
+    const offer = review?.offer ?? this.idleOpportunity;
+    if (!offer?.selfie || offer.id !== args.opportunity || +now - offer.at >= IDLE_DECISION_TTL ||
+        !this.cfg().selfieEnabled || !this.idleContext(now) || this.memoryStore.error) return '本次自拍机会已结束。';
+    const {action, photo_id:id} = args;
+    if (action === 'take') {
+      const day = localParts(now, this.tz()).date;
+      if (review || !offer.selfie.take || !this.selfies.canTake(day)) return '本次不能再拍照，可以选择其他活动。';
+      if (typeof args.scene !== 'string' || !args.scene.trim() || args.scene.length > 120
+          || /https?:|[\r\n]|\[CQ:|[0-9]{6}/i.test(args.scene)) return '请只用简短的一句话描述自己的构图，别附隐私或链接。';
+      this.idleOpportunity = null;
+      try {
+        const id = await this.selfies.take(day, this.state.activity, args.scene.trim(), this.visionAbort.signal);
+        this.photoReview = { id, offer };
+        this.mind('action', '自拍已存入相册', {photoId:id});
+        const text = '已生成一张自拍，photo_id=' + id + '。暂存本地。用同一活动编号选 keep 留存、discard 放弃'
+          + (offer.selfie.target ? '或 share 预约私发给主人' : '') + '。还没有发出，请勿直接发消息。';
+        try {
+          if (this.cfg().selfiePreviewEnabled && this.host?.modelFacts.accepts('image/jpeg')) {
+            const preview = this.selfies.preview(id);
+            if (preview) return {text,blobs:[{...preview,name:'selfie-preview.jpg',fallbackText:'[自拍预览未显示]'}]};
+          }
+        } catch { /* 预览不可用时原图已保存在相册 */ }
+        return text + '没有看到成片，不要猜测画面细节。';
+      } catch {
+        this.mind('error','本次自拍未能生成或保存，不自动重试',{kind:'selfie'});
+        return '本次自拍未成功，没有可分享的新照片。已使用本次机会，不要重试或声称已拍。';
+      }
+    }
+    if (typeof id !== 'string' || (review ? review.id !== id : !offer.selfie.saved.includes(id)))
+      return '请使用本次新拍或邀请列出的相片编号。';
+    if (action === 'share') {
+      const allowed = offer.selfie.target;
+      const target = this.selfies.target(this.selfieAccount());
+      if (!allowed || !target || allowed.owner !== target.owner || allowed.account !== target.account ||
+          'target_id' in args || 'target_type' in args) return '这次不能私发，照片仍留在相册。不要改发其他地方。';
+      this.selfies.schedule(id, target, args);
+      this.mind('action','自拍已预约，等待主动联系判断',{photoId:id});
+    } else if (review && action === 'discard') this.selfies.update({id, action:'delete'});
+    else if (!review || action !== 'keep') return '请按邀请选择自拍操作。';
+    this.idleOpportunity = null;
+    this.photoReview = null;
+    return action === 'share' ? '已预约私发，尚未发送，请勿另发。' : action === 'discard' ? '已放弃本次新图。' : '已私存到相册。';
+  }
+
+  private selfieRecheck?: {id:string; after:number};
+
+  /** 模型已经选过照片和文案，到点只复核打扰成本，不能再唤醒一轮让它另外发图。 */
+  private async offerSelfieShare(photo: {id:string; caption:string; message:string}, now: Date): Promise<boolean> {
+    const cfg = this.cfg();
+    if (!this.host || this.stopped || this.togetherActive || (this.selfieRecheck?.id === photo.id && this.selfieRecheck.after > +now)) return false;
+    const lastUserAt = this.probeLastUser(+now);
+    const gate = evaluate({cfg, state:{...this.state,proactiveDueAt:null}, now, tz:this.tz(), lastUserAt,
+      countToday:this.countToday()});
+    if (!gate.ok || +now - Date.parse(this.state.lastProactiveAt ?? '') < CONTACT_GAP_MS) return false;
+    if (this.state.biliWatchReviews.some(r => cfg.biliChannelEnabled && r.dueAt && !r.offeredAt && Date.parse(r.dueAt) <= +now)) return false;
+    const p = localParts(now, this.tz());
+    const reason = '想给主人看看自拍，' + photo.caption;
+    const speech = photo.message || '[自拍] ' + photo.caption;
+    const decision = this.decideProactive({key:'selfie:'+photo.id,source:'selfie',salience:0.8,text:speech},now,{
+      busy:/开会|上课|工作|忙|面试|考试/.test(currentItem(this.state.agenda,p.minutes)?.title ?? ''),
+      minutesSinceUser:lastUserAt == null ? null : (+now-lastUserAt)/60_000,
+    });
+    if (!decision.ok) {
+      this.selfieRecheck = {id:photo.id, after:+now+15*60_000};
+      return false;
+    }
+    this.selfieRecheck = undefined;
+    const result = await this.selfies.send(photo.id, this.selfieAccount(),
+      params => this.oneBot.call('send_private_msg',params,30_000));
+    if (result !== 'sent') {
+      this.mind('error',result === 'failed' ? '自拍发送失败，保留原图' : '自拍回执不明，停止重发',{photoId:photo.id});
+      return true;
+    }
+    const at = new Date();
+    this.countSpoken(at);
+    this.state.proactiveCount = this.countToday() + 1;
+    this.state.proactiveDay = localParts(at,this.tz()).date;
+    this.state.lastProactiveAt = at.toISOString();
+    this.state.lastProactiveReason = reason;
+    this.state.lastCognitionContactAt = at.toISOString();
+    this.state.lastCognitionContactText = speech;
+    this.state.cognitionAwaitingReply = true;
+    this.state.pendingFollowupThreadId = '';
+    this.state.pendingFollowupAt = '';
+    this.noteSent({text:speech, at:at.toISOString(),reason,wakeReason:reason},at);
+    this.mind('spoken','自拍已私发给主人',{via:'qq',photoId:photo.id});
+    this.save(true);
+    return true;
+  }
+
+  private writingEnabled(): boolean {
+    const cfg = this.cfg();
+    return cfg.idleActivitiesEnabled && cfg.idleWritingEnabled !== false;
+  }
+
+  private cancelDisabledShares(): boolean {
+    const pending = this.state.pendingTrigger?.key.startsWith('work:') === true;
+    if (!pending && !this.state.workShares.length) return false;
+    if (this.cfg().proactiveEnabled && this.writingEnabled()) return false;
+    this.state.workShares = [];
+    if (pending) this.state.pendingTrigger = null;
+    this.save(true);
+    return pending;
+  }
+
+  private async toolWork(args: Record<string, unknown>): Promise<string> {
+    const now = new Date();
+    const offer = this.idleOpportunity;
+    if (!this.writingEnabled() || !offer || offer.id !== args.opportunity
+      || now.getTime() - offer.at >= IDLE_DECISION_TTL || !this.idleContext(now)) return '这次空闲已结束。';
+    const shareEnabled = this.cfg().proactiveEnabled;
+    if (args.action === 'share' && !shareEnabled) return '主动联系已关闭，可以选择其他活动。';
+    if (this.memoryStore.error && args.action !== 'list' && args.action !== 'read') throw new Error(this.memoryStore.error);
+    const result = this.shelf.run(args, now);
+    if (result.view !== undefined) return result.view;
+    this.idleOpportunity = null;
+    const { work, share } = result;
+    if (share && shareEnabled) {
+      this.state.workShares = [...this.state.workShares.filter(item => item.workId !== work.id), share];
+      if (this.state.pendingTrigger?.key === 'work:' + work.id) this.state.pendingTrigger = null;
+      this.save(true);
+    }
+    this.mind('action', '闲时创作《' + work.title + '》', { workId: work.id, action: String(args.action) });
+    const status = share ? (shareEnabled ? '分享想法已交给主动联系判断，还没发出。' : '主动联系关闭，未安排分享。') : '本次没有安排分享。';
+    return '已记录《' + work.title + '》，编号 ' + work.id + '，共 ' + work.chapterCount + ' 章。' + status + '本次空闲结束，无需报备。';
   }
 
   private async decideIdleActivity(args: Record<string, unknown>): Promise<string> {
@@ -4279,7 +4674,10 @@ export class CompanionWorld implements World {
 
   private async toolQqRecent(args: Record<string, unknown>): Promise<string> {
     const limit = Math.max(1, Math.min(20, Number(args.limit) || 8));
-    const messages = this.oneBot.recentMessages(limit);
+    const requested = trimText(args.group_id, 30);
+    const current = this.groups.targetFor(this.oneBot.status().selfId);
+    if (current === 'blocked' || (current && requested && requested !== current)) return '本轮只能查看当前群，无法确认时不读取。';
+    const messages = this.oneBot.recentMessages(limit, current || requested || '');
     if (!messages.length) return '最近没有收到 QQ 消息。';
     return messages.map((message) => {
       const kind = message.messageType === 'group' ? '群' : '私聊';
@@ -4373,6 +4771,7 @@ public static class IdleCheck {
   }
 
   private async toolOneBotCall(args: Record<string, unknown>): Promise<string> {
+    if (this.inGroupTurn()) return '群聊只能通过 qq_reply 或 qq_send 回复当前群。';
     if (!this.cfg().qqChannelEnabled) return 'QQ 通道未启用（可选功能，默认关闭）。';
     const name = trimText(args.action, 80);
     if (!name) return 'onebot_call 需要 action。';
@@ -4412,7 +4811,9 @@ public static class IdleCheck {
     if (!messageId || !text) return 'qq_reply 需要 message_id 和 text。';
     try {
       const wake = this.wakeTracking;
-      await this.oneBot.reply(messageId, text);
+      const group = this.groups.targetFor(this.oneBot.status().selfId);
+      if (group === 'blocked') return '不能确认当前群，未发送。';
+      await this.oneBot.reply(messageId, text, group || undefined);
       this.confirmQqSpeech(wake, text);
       return `已引用回复 ${messageId}。`;
     } catch (error) {
@@ -4660,6 +5061,9 @@ public static class IdleCheck {
     if (!this.cfg().qqChannelEnabled) return 'QQ 通道未启用（可选功能，默认关闭）。';
     const targetType = args.target_type === 'group' ? 'group' : 'private';
     const targetId = trimText(args.target_id, 30);
+    const originGroup = this.groups.targetFor(this.oneBot.status().selfId);
+    if (originGroup && (targetType !== 'group' || !/^\d+$/.test(targetId)
+      || targetId !== originGroup)) return '群聊只能回复当前群，未发送。';
     const text = trimText(args.text, 1000);
     if (!targetId || !text) return 'qq_send 需要 target_id 和 text。';
     const wake = this.wakeTracking;
@@ -4668,6 +5072,7 @@ public static class IdleCheck {
         if (text.length > 200) return 'QQ 语音最多 200 字。';
         const wav = await this.previewVoice(text, AbortSignal.timeout(30_000), false);
         if (!wav) return '语音合成未成功，请检查 GPT-SoVITS 的语音预览。';
+        if (originGroup !== this.groups.targetFor(this.oneBot.status().selfId)) return '当前群或账号已改变，语音未发送。';
         await this.oneBot.sendVoice(targetType, targetId, Buffer.from(wav, 'base64'));
         this.confirmQqSpeech(wake, text);
         return `已发送语音到${targetType === 'group' ? '群' : 'QQ'} ${targetId}。`;
@@ -4683,6 +5088,7 @@ public static class IdleCheck {
 
   private async toolState(args: Record<string, unknown>): Promise<string> {
     const action = String(args.action ?? 'get');
+    if (this.state.restUntil || action === 'update') this.refreshState();
     if (action === 'update') {
       if (typeof args.energy === 'number') this.state.energy = clampNumber(args.energy, 0, 100);
       if (typeof args.mood === 'number') this.state.mood = clampNumber(args.mood, 0, 100);
@@ -5188,6 +5594,8 @@ public static class IdleCheck {
 
   /** 空闲胡思乱想：每天有限次数，写低权重 episode（tag musing），不主动发消息。 */
   private async maybeMuse(now: Date): Promise<void> {
+    if (this.gameEngaged()) return;
+    if (Date.parse(this.state.restUntil) > now.getTime()) return;
     const cfg = this.cfg();
     const enabled = cfg.musingEnabled !== false;
     const cap = Number.isFinite(cfg.musingDailyCap) ? cfg.musingDailyCap : 2;
@@ -5253,7 +5661,7 @@ public static class IdleCheck {
     const batch: Array<{ text: string; ts: string; source: string; scope: string; cursor: number }> = [];
     for (let c = from; c <= upTo; c += 1) {
       const event = this.host.store.get(c);
-      if (!event || !isHumanEvent(event)) continue;
+      if (!event || !isHumanEvent(event) || isGroupEvent(event)) continue;
       batch.push({
         text: event.text,
         ts: event.ts,

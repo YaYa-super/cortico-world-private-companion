@@ -81,6 +81,8 @@ export const SOURCE_VALUE: Record<string, number> = {
   social: 0.6,
   qq: 0.68,
   bili: 0.62,
+  creative: 0.62,
+  selfie: 0.62,
   contact: 0.5,
   holiday: 0.5,
   agenda: 0.45,

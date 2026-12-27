@@ -148,13 +148,13 @@ test('merges 返回合并摘要，供新面板撤销', async () => {
 
 test('QQ/B站面板和工具默认关闭，打开可选开关后才出现', async () => {
   const off = world();
-  assert.deepEqual(off.webUi().panels.map((panel) => panel.id), ['life', 'settings']);
+  assert.deepEqual(off.webUi().panels.map((panel) => panel.id), ['life', 'gomoku', 'settings']);
   assert.deepEqual((off.webUi() as { config?: unknown[] }).config, []);
   assert.equal(off.tools().some((tool) => tool.name.startsWith('qq_')), false);
   const offRecent = await off.tools().find((tool) => tool.name === 'qq_recent')?.handler({});
   assert.equal(offRecent, undefined);
   const on = world({ qqChannelEnabled: true, biliChannelEnabled: true });
-  assert.deepEqual(on.webUi().panels.map((panel) => panel.id), ['life', 'qq', 'bili', 'settings']);
+  assert.deepEqual(on.webUi().panels.map((panel) => panel.id), ['life', 'gomoku', 'qq', 'bili', 'settings']);
   const onNames = on.tools().map((tool) => tool.name);
   assert.ok(onNames.includes('qq_status'));
   assert.ok(onNames.includes('qq_recent'));
@@ -223,14 +223,14 @@ test('记忆查询零命中也留下可查的日志', async () => {
     event.refs.query === '没有写入过的事情' && event.refs.hits === 0));
 });
 
-test('普通群聊生成的主动候选不包含发言人的名字或正文', async () => {
+test('群里明确求助生成的主动候选不包含发言人的名字或正文', async () => {
   const w = world({ qqChannelEnabled: true }) as unknown as {
     state: { pendingTrigger: { reason: string } };
     handleQqMessage(message: Record<string, unknown>): Promise<void>;
   };
   await w.handleQqMessage({
     at: new Date().toISOString(), messageType: 'group', userId: '12345', groupId: '98765', messageId: '1',
-    nickname: '群友昵称', text: '这段群聊正文不能成为内部指令', imageKeys: [],
+    nickname: '群友昵称', text: '请问大家有谁了解这个情况吗？', imageKeys: [],
   });
   assert.equal(w.state.pendingTrigger.reason, 'QQ 群里有新消息');
 });

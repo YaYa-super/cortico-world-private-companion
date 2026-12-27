@@ -10,6 +10,17 @@ export interface CompanionConfig {
   /** 可选 QQ（OneBot）通道；默认关闭。 */
   qqChannelEnabled: boolean;
   idleActivitiesEnabled: boolean;
+  idleWritingEnabled: boolean;
+  expressionLearningEnabled: boolean;
+  companionOwnerQq: string;
+  selfieEnabled: boolean;
+  selfieShareEnabled: boolean;
+  selfiePreviewEnabled: boolean;
+  selfieBaseUrl: string;
+  selfieModel: string;
+  selfieReferencePath: string;
+  selfieOutfit: string;
+  selfieDailyLimit: number;
   idleQzoneEnabled: boolean;
   /** 可选 B站只读通道；默认关闭。 */
   biliChannelEnabled: boolean;
@@ -159,6 +170,17 @@ export const COMPANION_DEFAULTS: CompanionConfig = {
   displayName: '大肥鱼',
   qqChannelEnabled: false,
   idleActivitiesEnabled: true,
+  idleWritingEnabled: true,
+  expressionLearningEnabled: false,
+  companionOwnerQq: '',
+  selfieEnabled: false,
+  selfieShareEnabled: false,
+  selfiePreviewEnabled: false,
+  selfieBaseUrl: '',
+  selfieModel: '',
+  selfieReferencePath: '',
+  selfieOutfit: '',
+  selfieDailyLimit: 1,
   idleQzoneEnabled: false,
   biliChannelEnabled: false,
   qqLegacyTools: false,
@@ -368,6 +390,50 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
       'worlds.companion.idleActivitiesEnabled': {
         type: 'boolean', title: '鱼鱼闲时主动做事',
         description: '闲下来或日程、心情变化时，让角色选择自己想做的事，也可以什么都不做。',
+      },
+      'worlds.companion.idleWritingEnabled': {
+        type: 'boolean', title: '闲时独立创作',
+        description: '允许角色在空闲时写作、改稿和考虑分享。关闭后仍可在书架查看作品。',
+      },
+      'worlds.companion.expressionLearningEnabled': {
+        type: 'boolean', title: '学习私聊表达',
+        description: '在本地整理桌宠和指定主人 QQ 私聊中的说话习惯。在「表达」里采纳才会使用，关闭后停用。',
+      },
+      'worlds.companion.companionOwnerQq': {
+        type: 'string', title: '主人 QQ 号',
+        description: '用于识别允许学习的私聊，也是自拍唯一可发送的对象。留空时只学习桌宠对话，不能发送自拍。',
+      },
+      'worlds.companion.selfieEnabled': {
+        type: 'boolean', title: '允许闲时生成自拍',
+        description: '生图服务可能收费。会向所选服务提交角色参考图、穿搭、活动和构图，不调用摄像头。默认只存本地相册。',
+      },
+      'worlds.companion.selfieShareEnabled': {
+        type: 'boolean', title: '允许主动私发自拍',
+        description: '需开启 QQ 与主动联系。只向指定主人私发，遵守免打扰和主动上限。关闭会取消未发送的预约。',
+      },
+      'worlds.companion.selfiePreviewEnabled': {
+        type: 'boolean', title: '让鱼鱼看自拍预览',
+        description: '聊天模型支持看图时，把缩略图交给它判断留存和分享。可能增加图片用量，并在聊天历史中保留预览。',
+      },
+      'worlds.companion.selfieBaseUrl': {
+        type: 'string', title: '生图服务地址',
+        description: '填支持图片编辑的兼容接口地址，包含 /v1。远程需 HTTPS，本机可用 http://127.0.0.1:端口/v1。',
+      },
+      'worlds.companion.selfieModel': {
+        type: 'string', title: '生图模型',
+        description: '填写服务提供的模型名，需支持带参考图的 /images/edits 和 base64 图片返回。',
+      },
+      'worlds.companion.selfieReferencePath': {
+        type: 'string', title: '角色参考图',
+        description: '选有权使用的 PNG、JPEG 或 WebP，最大 8 MB。留空用本项目的鱼鱼头像。',
+        'x-path': { kind: 'file', extensions: ['png', 'jpg', 'jpeg', 'webp'] },
+      },
+      'worlds.companion.selfieOutfit': {
+        type: 'string', title: '日常穿搭', description: '留空时沿用角色参考图里的衣服。',
+      },
+      'worlds.companion.selfieDailyLimit': {
+        type: 'integer', title: '每天最多尝试生图', minimum: 1, maximum: 5,
+        description: '默认每天一次，失败也占用次数。生成后留存或分享不会再次生图。',
       },
       'worlds.companion.idleQzoneEnabled': {
         type: 'boolean', title: '允许闲时发 QQ 空间说说',
@@ -801,7 +867,9 @@ const MEMORY_KEYS = [
   'displayName',
   'proactiveEnabled', 'proactiveDailyCap', 'proactiveDecision', 'proactiveClinginess',
   'idleGateMin', 'quietStart', 'quietEnd', 'sleepStart', 'sleepEnd',
-  'agendaEnabled', 'energyDecayPerHour', 'journalInPrompt', 'idleActivitiesEnabled',
+  'agendaEnabled', 'energyDecayPerHour', 'journalInPrompt', 'idleActivitiesEnabled', 'idleWritingEnabled',
+  'expressionLearningEnabled', 'companionOwnerQq', 'selfieEnabled', 'selfieShareEnabled',
+  'selfieBaseUrl', 'selfieModel', 'selfieReferencePath', 'selfieOutfit', 'selfieDailyLimit', 'selfiePreviewEnabled',
   'memoryEnabled', 'memoryCapture', 'memoryRetentionDays', 'memoryNotesInPrompt',
   'userModelInPrompt', 'workingMemoryInPrompt', 'emotionEchoEnabled',
   'musingEnabled', 'musingIdleHours', 'musingDailyCap',

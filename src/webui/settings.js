@@ -1,4 +1,5 @@
 const CSS = `.fish-settings{--ink:#2c2a25;--muted:#8a8478;--accent:#427f77;--paper:#f4efe4;--line:#e7dfd0;--card:#fffdf8;--gold:#c89a4b;--teal-soft:#dcebe7;container-type:inline-size;color:var(--ink);font:14px/1.52 "Microsoft YaHei","PingFang SC",system-ui,sans-serif;background:var(--paper);border:1px solid var(--line);border-radius:18px;overflow:hidden}
+.fs-row.fs-secret{background:#f6f9f4;flex-wrap:wrap}.fs-secret .fs-copy{flex:1 1 172px;overflow-wrap:anywhere}.fs-secret .fs-control{flex:1 1 190px;max-width:100%;flex-wrap:wrap}.fs-secret .fs-control input[type=password]{width:100%;background:var(--card)}
 .fish-settings *{box-sizing:border-box}.fish-settings [hidden]{display:none!important}
 .fs-head{display:flex;align-items:center;gap:13px;padding:20px 24px;color:#fffdf3;background:linear-gradient(110deg,#3a6b61,#427f77 72%,#5d8a7e);border-bottom:3px solid #c89a4b}
 .fs-head img{width:48px;height:48px;border-radius:15px;object-fit:cover;background:#f3e7cc}.fs-head h2,.fs-body h3{margin:0;color:inherit;line-height:1.3}.fs-head h2{font-size:22px;font-weight:650;letter-spacing:.04em}.fs-search{margin-left:auto;width:min(38%,300px);border:1px solid #ffffff50;border-radius:9px;padding:9px 12px;background:#ffffff14;color:white;font:inherit}.fs-search::placeholder{color:#f1e8d6}
@@ -13,15 +14,17 @@ const CSS = `.fish-settings{--ink:#2c2a25;--muted:#8a8478;--accent:#427f77;--pap
 
 const sections = [
   { id: 'quick', name: '常用', color: '#52866d', keys: 'idleActivitiesEnabled proactiveEnabled biliSelfWatchEnabled idleQzoneEnabled qqChannelEnabled biliChannelEnabled' },
-  { id: 'life', name: '生活与联系', color: '#b28245', keys: 'displayName idleActivitiesEnabled proactiveEnabled proactiveDailyCap quietStart quietEnd', more: 'styleNote agendaEnabled sleepStart sleepEnd energyDecayPerHour proactiveDecision proactiveClinginess idleGateMin weatherEnabled weatherCity holidayEnabled' },
+  { id: 'life', name: '生活与联系', color: '#b28245', keys: 'displayName idleActivitiesEnabled proactiveEnabled proactiveDailyCap quietStart quietEnd', more: 'idleWritingEnabled styleNote agendaEnabled sleepStart sleepEnd energyDecayPerHour proactiveDecision proactiveClinginess idleGateMin weatherEnabled weatherCity holidayEnabled' },
   { id: 'memory', name: '记忆', color: '#8c789c', keys: 'memoryEnabled memoryCapture memoryRetentionDays journalInPrompt', more: 'memoryNotesInPrompt userModelInPrompt workingMemoryInPrompt emotionEchoEnabled musingEnabled musingIdleHours musingDailyCap mergeEnabled mergeSimilarity mindLogLevel gitmemWorkspace gitmemReadThrough' },
+  { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq selfieEnabled selfieShareEnabled', more: 'selfieBaseUrl selfieModel selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled' },
   { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
   { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice' },
   { id: 'media', name: '感知与联网', color: '#6d9389', keys: 'screenEnabled webSearchEnabled preferLocalMediaVision mediaAutoCaptionEnabled', more: 'screenProbeAfterMinutes screenProbeSalience screenProbeIdleLimitSeconds webSearchModel webSearchMaxSearches webSearchMaxTokens mediaCaptionBaseUrl mediaCaptionModel mediaCaptionCommand' },
   { id: 'lab', name: '实验功能', color: '#877d70', keys: 'cognitionMode heartbeatEnabled', more: 'cognitionIntervalMin cognitionContactMode heartbeatMinIdleMinutes heartbeatChancePercent' },
 ];
 const quickCopy = {
-  idleActivitiesEnabled: ['闲时主动做事', '看视频、写手记，或歇一会儿'],
+  idleActivitiesEnabled: ['闲时主动做事', '看视频、写手记、写作品，或歇一会儿'],
+  idleWritingEnabled: ['闲时独立创作', '允许写作和考虑分享，关闭后书架仍保留'],
   proactiveEnabled: ['主动联系', '有想分享的事时来找你'],
   biliSelfWatchEnabled: ['自己看 B 站', '从新片和旧片里自己选'],
   idleQzoneEnabled: ['发 QQ 动态', '允许发好友可见的说说'],
@@ -72,6 +75,7 @@ export default { panels: { settings: { async mount(ctx) {
   let fields = new Map(), busy = false;
   let current = sections[0];
   let autoSaveTimer = 0;
+  let syncSelfieKey, keyWrite;
   const navButtons = new Map();
   const undo = button('撤销修改', () => { draft.clear(); render(); status(); });
   const save = button('保存修改', persist, 'fs-btn primary');
@@ -145,6 +149,7 @@ export default { panels: { settings: { async mount(ctx) {
     const change = () => {
       const v = input.type === 'checkbox' ? input.checked : input.type === 'number' && input.value !== '' ? input.valueAsNumber : input.value;
       if (Object.is(v, field.value)) draft.delete(key); else draft.set(key, v);
+      if (key === 'selfieBaseUrl') syncSelfieKey?.(false);
       const error = validate(field, v);
       input.setAttribute('aria-invalid', String(Boolean(error)));
       status(error ? name + ' · ' + error : undefined, Boolean(error));
@@ -163,12 +168,76 @@ export default { panels: { settings: { async mount(ctx) {
     r.append(copy, control);
     return r;
   }
+  // 密钥只在用户点击保存时单独提交，不进入 fields、draft 和普通设置的自动保存流程。
+  function selfieKeyRow() {
+    const wrap = el('div', 'fs-row fs-secret');
+    const copy = el('div', 'fs-copy'), controls = el('div', 'fs-control');
+    const label = el('label', '', '生图服务密钥');
+    const hint = el('small');
+    hint.id = 'fs-key-status';
+    hint.setAttribute('role', 'status');
+    const input = el('input');
+    input.id = label.htmlFor = 'fs-selfieKey';
+    input.type = 'password';
+    input.autocomplete = 'new-password';
+    input.placeholder = '输入新密钥';
+    input.setAttribute('aria-describedby', hint.id);
+    const submit = button('保存密钥', () => apply(false), 'fs-btn primary');
+    const clear = button('清除密钥', () => apply(true));
+    copy.append(label, hint, el('small', '', '仅点击「保存密钥」才会保存，切换分类会清空输入。'));
+    controls.append(input, submit, clear);
+    wrap.append(copy, controls);
+    let revision = 0, configured = false, loading = false, message = '';
+    const baseUrl = () => fields.get('selfieBaseUrl').value || '';
+    function draw() {
+      const changed = draft.has('selfieBaseUrl');
+      if (changed) input.value = '';
+      hint.textContent = changed ? '请先保存新地址，再为此地址重新设置密钥。'
+        : message || (configured ? '当前地址已配置密钥。' : baseUrl() ? '当前地址未配置密钥。' : '请先填写并保存生图服务地址。');
+      input.disabled = changed || loading || !baseUrl().trim();
+      submit.disabled = input.disabled || !input.value.trim();
+      clear.disabled = changed || loading || !configured;
+    }
+    async function request(payload, switched = false) {
+      const version = ++revision;
+      loading = true;
+      input.value = '';
+      message = payload ? '正在更新密钥…' : '正在读取密钥状态…';
+      draw();
+      try {
+        if (keyWrite) await keyWrite.catch(() => {});
+        if (ctx.signal.aborted || version !== revision) return;
+        const result = payload ? await (keyWrite = ctx.invoke('selfieKey', [payload])) : await ctx.invoke('selfieKey');
+        if (version !== revision) return;
+        configured = result.configured;
+        message = switched && !configured && baseUrl() ? '服务地址已变更，请为此地址重新设置密钥。' : '';
+      } catch {
+        // 不直接显示可能带请求参数的错误文本。
+        if (version === revision) message = payload ? '密钥未更新，请检查已保存的服务地址后重试。' : '读取密钥状态失败，请重新打开本页。';
+      } finally {
+        if (payload) keyWrite = null;
+        if (version === revision) { loading = false; draw(); }
+      }
+    }
+    function apply(remove) {
+      if (busy || loading || keyWrite || draft.has('selfieBaseUrl') || (remove ? clear : submit).disabled) return;
+      void request(remove ? { clear: true } : { key: input.value.trim(), baseUrl: baseUrl() });
+    }
+    input.addEventListener('input', draw);
+    syncSelfieKey = saved => saved ? request(undefined, true) : draw();
+    void request();
+    return wrap;
+  }
   function list(keys, quick = false) {
     const wrap = el('div', quick ? 'fs-quick' : 'fs-list');
-    for (const key of keys) if (fields.has(key)) wrap.append(row(fields.get(key), quick));
+    for (const key of keys) if (fields.has(key)) {
+      wrap.append(row(fields.get(key), quick));
+      if (key === 'selfieBaseUrl') wrap.append(selfieKeyRow());
+    }
     return wrap;
   }
   function render() {
+    syncSelfieKey = null;
     const q = search.value.trim().toLowerCase();
     for (const [id, b] of navButtons) b.setAttribute('aria-pressed', String(!q && current.id === id));
     body.scrollTop = 0;
@@ -178,7 +247,8 @@ export default { panels: { settings: { async mount(ctx) {
       for (const section of sections.slice(1)) {
         const keys = categoryKeys(section).filter((k) => {
           const f = fields.get(k);
-          return f && [section.name, k, f.schema.title, f.schema.description, ...(quickCopy[k] || [])].join(' ').toLowerCase().includes(q);
+          const extra = k === 'selfieBaseUrl' ? '生图服务密钥 自拍密钥 API Key selfieKey' : '';
+          return f && [section.name, k, f.schema.title, f.schema.description, extra, ...(quickCopy[k] || [])].join(' ').toLowerCase().includes(q);
         });
         if (keys.length) { hits += keys.length; body.append(el('h4', '', section.name), list(keys)); }
       }
@@ -188,7 +258,7 @@ export default { panels: { settings: { async mount(ctx) {
     body.append(list(words(current.keys), current.id === 'quick'));
     const more = categoryKeys(current).filter((key) => !words(current.keys).includes(key));
     if (more.length) {
-      body.append(el('h4', '', '更多设置'), list(more));
+      body.append(el('h4', '', current.id === 'sharing' ? '生图服务' : '更多设置'), list(more));
     }
   }
   function categoryKeys(section) {
@@ -220,6 +290,7 @@ export default { panels: { settings: { async mount(ctx) {
         for (const path of Object.keys(values)) {
           const k = path.split('.').pop();
           fields.get(k).value = values[path]; draft.delete(k);
+          if (k === 'selfieBaseUrl') syncSelfieKey?.(true);
           if (['biliCookieFile','biliBrowserPath','biliOwnerUid'].includes(k)) needsRestart = true;
         }
       }

@@ -14,6 +14,19 @@ const obj = (properties: Record<string, unknown>, required: string[]): Record<st
 
 export const TOOL_SPECS: ToolSpec[] = [
   {
+    name: 'companion_gomoku',
+    description: '私人五子棋面板。invite 邀请，get 看棋盘和聊天，move 落一子，chat 聊一句。以返回的局面和胜负为准。',
+    parameters: obj({
+      action: { type: 'string', enum: ['invite','get','move','chat'] },
+      gameId: { type: 'string', description: 'move/chat 必填当前棋局编号' },
+      ply: { type: 'integer', minimum: 0, maximum: 224, description: 'move 必填当前已落子总数' },
+      at: { type: 'string', description: 'move 必填空位 A1 至 O15，中心 H8' },
+      text: { type: 'string', description: 'chat 必填，邀请或落子也可带一句话' },
+    }, ['action']),
+    tags: ['write'],
+    usage: '私聊可邀请用户去五子棋面板，等对方开局。每次只下自己的一手，棋局内回复不另发。',
+  },
+  {
     name: 'companion_idle_decide',
     description: '收到闲时活动邀请时选一次。视频填新片或重看、确切 BV 和观看方式。可先用 companion_journal 的 today 翻看当天日记，再写一笔手记。好友可见的 QQ 动态填正文。也可以什么都不做。',
     parameters: obj({
@@ -27,6 +40,37 @@ export const TOOL_SPECS: ToolSpec[] = [
       continue_interest: { type: 'boolean', description: '兼容单条念头。多条时使用 interest_index。' },
       reason: { type: 'string', description: '自己此刻为什么想这样做' },
       text: { type: 'string', description: '生活手记或空间说说的正文' },
+    }, ['opportunity', 'action']),
+    tags: ['write'],
+  },
+  {
+    name: 'companion_selfie',
+    description: '只在自己的空闲邀请中使用。take 用角色参考图生成一张自拍，成功后默认私存。再用同一编号和返回的 photo_id 选 keep 留存、discard 放弃本次新图、share 预约私发给主人。也可在以后一次空闲分享邀请列出的已存照片。生成失败就结束，不重试、不声称拍过。不得改用其他通道。',
+    parameters: obj({
+      opportunity: { type: 'string', description: '本次空闲活动编号' },
+      action: { type: 'string', enum: ['take','keep','discard','share'] },
+      scene: { type: 'string', maxLength: 120, description: 'take 必填。只写自己的动作、光线、表情和构图，不含他人或聊天隐私' },
+      photo_id: { type: 'string', description: '除 take 外必填，取实际照片编号' },
+      caption: { type: 'string', maxLength: 120, description: 'share 可附给主人的一句话，留空只发图' },
+      delay_minutes: { type: 'integer', minimum: 0, maximum: 1440, description: '几分钟后开始考虑发送，默认现在' },
+    }, ['opportunity','action']),
+    tags: ['write'],
+  },
+  {
+    name: 'companion_work',
+    description: '只在闲时邀请内创作。list 翻书架，read 读一章末稿，均不消耗机会。create 开篇、continue 续一章、revise 保留旧稿另存一版、pause 搁置、resume 恢复、finish 完结、share 考虑分享，任选一项后本次空闲结束。默认私存。',
+    parameters: obj({
+      opportunity: { type: 'string', description: '当前空闲活动编号' },
+      action: { type: 'string', enum: ['list', 'read', 'create', 'continue', 'revise', 'pause', 'resume', 'finish', 'share'] },
+      work_id: { type: 'string', description: '除 list、create 外必填，取书架 id' },
+      page: { type: 'integer', minimum: 1, description: 'list 每页 8 部' },
+      chapter: { type: 'integer', minimum: 1, description: 'read 或 revise 的章序号，默认最后一章' },
+      title: { type: 'string', maxLength: 60, description: '新作品名' },
+      heading: { type: 'string', maxLength: 60, description: '新章标题' },
+      text: { type: 'string', maxLength: 2400, description: '开篇、续写或修订时提交该章完整原文' },
+      progress: { type: 'string', maxLength: 120, description: '写到哪，下次想怎么接' },
+      share_note: { type: 'string', maxLength: 160, description: '只在确实想给主人讲时填一句想法。交给主动联系判断，不直接发。share 必填。' },
+      delay_minutes: { type: 'integer', minimum: 0, maximum: 1440, description: '几分钟后再考虑分享' },
     }, ['opportunity', 'action']),
     tags: ['write'],
   },
@@ -241,6 +285,7 @@ export const TOOL_SPECS: ToolSpec[] = [
     description:
       '夜间整理记忆：action=plan 返回过去 24 小时的人话、未完成的约定和整理要求；'
       + 'action=apply 提交 0-6 条结构化记录（episode/fact/person/thread/self）。'
+      + '互动纪念日由本地规则从原始私聊整理，不要代拟首次经历或推测日期。'
       + '只写有依据的事，不要写工具回执，不要删东西。',
     parameters: obj(
       {
@@ -295,8 +340,11 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'qq_recent',
-    description: '读取最近收到的 QQ 消息（昵称、私聊/群、文本、图片地址），只读。',
-    parameters: obj({ limit: { type: 'integer', minimum: 1, maximum: 20, description: '返回几条，默认 8' } }, []),
+    description: '读取最近 QQ 消息。默认只看私聊，指定 group_id 才看该群。群聊回合只能读当前群。',
+    parameters: obj({
+      group_id: { type: 'string', description: '指定一个群号' },
+      limit: { type: 'integer', minimum: 1, maximum: 20, description: '返回几条，默认 8' },
+    }, []),
     tags: ['read'],
     usage: '用户问「刚才谁找我」「QQ 上说了什么」时用；不要把整段聊天念出来。',
   },
@@ -524,7 +572,7 @@ export const TOOL_SPECS: ToolSpec[] = [
 
   {
     name: 'qq_reply',
-    description: '引用一条最近收到的 QQ 消息回复，自动带回原会话（私聊/群）。',
+    description: '引用最近收到的 QQ 消息回复，自动带回原会话。群聊回合只能回复当前群。',
     parameters: obj(
       {
         message_id: { type: 'string', description: 'qq_recent 里的 message_id' },
@@ -754,6 +802,9 @@ export const TOOL_SPECS: ToolSpec[] = [
 /** 给人看的一句话（设置页与市场）。 */
 export const TOOL_SUMMARIES: Record<string, string> = {
   companion_idle_decide: '为这次空闲选择一项活动，也可以跳过。',
+  companion_work: '在空闲时独立创作、翻阅作品或考虑分享。',
+  companion_selfie: '按意愿生成、留存或预约私发一张角色自拍。',
+  companion_gomoku: '邀请、查看棋盘、对弈或在棋局内聊天。',
   companion_state: '查看/修改角色自己的精力、心情、在做什么。',
   companion_agenda: '查看/安排今天的节目单。',
   companion_profile: '读写关系卡：称呼、关系、生日、偏好。',

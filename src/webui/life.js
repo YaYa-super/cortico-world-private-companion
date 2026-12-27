@@ -1,8 +1,7 @@
 /**
- * 「她的一天」可视化面板（只读）：此刻 / 记忆星图 / 心理活动 / 关系。
+ * 「她的一天」可视化面板：此刻 / 记忆星图 / 心理活动 / 关系 / 书架 / 纪念日 / 表达 / 相册。
  *
- * 纯 DOM + 2D canvas 伪 3D，不引外部库；数据来自 world.ts 的 dashboard / constellation。
- * 与旧的「记忆」面板并存：旧面板继续做精确列表与撤销合并，这里负责观察。
+ * 纯 DOM + 2D canvas 伪 3D，不引外部库。各页按需从 world.ts 读取。
  */
 
 const STYLE_ID = 'cp-life-style';
@@ -103,6 +102,63 @@ const CSS = `
 .cp-journal-entry{display:grid;grid-template-columns:76px minmax(0,1fr);gap:12px;padding:10px 2px;border-top:1px solid var(--line)}
 .cp-journal-entry time{display:block;color:var(--muted);font-variant-numeric:tabular-nums;font-size:11px;margin-bottom:3px}
 .cp-journal-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+/* 书架和纪念日 */
+.cp-library{overflow-wrap:anywhere}
+.cp-library .cp-input{min-width:0;max-width:100%;font:inherit;padding:6px 8px}
+.cp-library .cp-chip{font-size:12px;padding:5px 12px;color:var(--ink)}
+.cp-library .cp-chip.on{background:var(--teal);border-color:var(--teal);color:white}
+.cp-library .cp-chip:not(.on):hover{background:var(--teal-soft)}
+.cp-library .cp-err:empty{display:none}
+.cp-shelf{display:grid;grid-template-columns:minmax(190px,26%) minmax(0,1fr);gap:18px}
+.cp-books{display:flex;flex-direction:column;gap:7px;max-height:60vh;overflow:auto;padding:5px}
+.cp-book{text-align:left;background:#faf5ea;color:var(--ink);font:inherit;border:1px solid var(--line);
+  border-left:4px solid var(--gold);border-radius:4px 11px 11px 4px;padding:10px 12px;cursor:pointer;flex:none}
+.cp-book:hover,.cp-book[aria-pressed=true]{background:var(--teal-soft);border-left-color:var(--teal)}
+.cp-book .cp-sub{display:block;margin-top:3px;color:#6a665d}
+.cp-reader{padding:5px 0;min-width:0;width:100%;max-width:52em;justify-self:center}
+.cp-progress{margin:6px 0 14px;color:#427169}
+.cp-reader select:first-child{flex:1 1 52%}
+.cp-draft{max-height:50vh;overflow:auto;padding:14px 0 0;margin-top:8px;border-top:1px dashed var(--line);
+  font-size:15px;line-height:1.95;color:#433b30}
+.cp-dates{max-height:65vh;overflow:auto;padding:0 5px}
+.cp-date{display:flex;gap:10px 16px;flex-wrap:wrap;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+.cp-date .cp-row{flex-wrap:wrap}
+.cp-date strong{flex:1 1 160px}
+.cp-date time{font-size:12px;font-variant-numeric:tabular-nums;color:#2f625b;background:var(--teal-soft);border-radius:7px;padding:5px 9px}
+.cp-date.muted time{color:var(--muted);background:#f3efe5}
+.cp-date.muted strong{color:var(--muted);font-weight:400}
+.cp-date form{flex-basis:100%;margin:0;padding:12px;border-radius:10px;background:#faf5ea}
+.cp-date form .cp-input{flex:1 1 165px;background:var(--card);border-color:var(--line)}
+.cp-narrow .cp-shelf{grid-template-columns:minmax(0,1fr);gap:7px}
+.cp-narrow .cp-books{max-height:24vh}
+.cp-narrow .cp-date{gap:8px}
+.cp-narrow .cp-date strong{flex-basis:45%}
+.cp-narrow .cp-date form .cp-input{flex-basis:100%}
+.cp-mid .cp-tabs{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));flex:1 0 450px}
+.cp-narrow .cp-tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%}
+.cp-narrow .cp-tab,.cp-mid .cp-tab{padding:6px 0;white-space:nowrap}
+/* 表达与自拍 */
+.cp-library .cp-sharebar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.cp-sharebar .cp-sub{flex:1 1 150px;color:#6a665d}
+.cp-share-note{margin:6px 0 12px;padding:7px 10px;background:var(--gold-soft);border-radius:8px;color:#765725;font-size:12px}
+.cp-share-list{max-height:60vh;overflow:auto;padding:4px}
+.cp-phrases{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(290px,100%),1fr));align-items:start;gap:10px}
+.cp-phrase{border:1px solid var(--line);border-radius:12px;padding:13px;background:#fffcf6}
+.cp-phrase strong,.cp-photo-info{flex:1 1 120px}
+.cp-phrase .cp-row,.cp-photo .cp-row{gap:7px;flex-wrap:wrap}
+.cp-phrase .cp-sub{margin:6px 0 3px;color:#6a665d}
+.cp-phrase details{margin:10px 0;font-size:12px;color:#427169}
+.cp-phrase summary{cursor:pointer}
+.cp-phrase blockquote{margin:5px 0;padding:6px 10px;background:#f8f2e6;border-left:2px solid var(--gold);color:#544d3e;white-space:pre-wrap}
+.cp-photo{padding:12px 0;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cp-photo-info time{display:block;margin-top:3px}
+.cp-photo .cp-pill{font-size:11px}
+.cp-photo .cp-alert{background:var(--coral-soft);color:#8f4637}
+.cp-photo-preview,.cp-photo-confirm{flex-basis:100%;border-radius:12px;background:#faf5ea;padding:10px}
+.cp-photo-preview{text-align:center;color:var(--muted);font-size:12px}
+.cp-photo-preview img{display:block;max-width:100%;max-height:45vh;border-radius:7px;margin:auto}
+.cp-photo-confirm .cp-chip.on{background:#a4442f;border-color:#a4442f}
+.cp-narrow .cp-photo-info{flex-basis:58%}
 /* memory */
 .cp-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
 .cp-input{background:#faf5ea;border:1px solid #eee5d4;border-radius:8px;padding:5px 9px;font-size:11px;color:var(--ink);min-width:180px}
@@ -275,7 +331,10 @@ export default {
         const viewRoot = el('div', 'cp-view');
         const tabs = [
           ['now', '此刻'], ['memory', '记忆'], ['mind', '心理'], ['bond', '关系'],
+          ['works', '书架'], ['anniversaries', '纪念日'], ['expressions', '表达'], ['selfies', '相册'],
         ];
+        const libraryLabels = { works: '创作书架', anniversaries: '共同的纪念日', expressions: '表达方式', selfies: '自拍相册' };
+        const libraryUpdates = new Map();
         let current = 'now';
         const tabButtons = new Map();
 
@@ -334,7 +393,8 @@ export default {
         mindView.style.display = 'none';
         const bondView = el('div');
         bondView.style.display = 'none';
-        viewRoot.append(nowView, memoryView, mindView, bondView);
+        const libraryView = el('div', 'cp-library');
+        viewRoot.append(nowView, memoryView, mindView, bondView, libraryView);
         app.append(head, viewRoot);
         root.append(app);
         const fit = () => {
@@ -405,6 +465,10 @@ export default {
           memoryView.style.display = id === 'memory' ? '' : 'none';
           mindView.style.display = id === 'mind' ? '' : 'none';
           bondView.style.display = id === 'bond' ? '' : 'none';
+          const inLibrary = Object.hasOwn(libraryLabels, id);
+          libraryView.style.display = inLibrary ? '' : 'none';
+          if (inLibrary) void openLibrary(id);
+          else libraryView.replaceChildren();
           if (id === 'memory') void ensureGraph();
           if (id === 'mind') void loadMind();
           if (id === 'bond') renderBond();
@@ -468,6 +532,11 @@ export default {
           const next = (d.agenda || []).find((item) => item.time > d.now.time);
           mainText.append(el('div', 'cp-sub', next ? `下一件：${next.time} ${next.title}` : '今天没有下一件了'));
           mainText.append(el('div', 'cp-sub', '下一次主动：等生活触发'));
+          const debt = Math.round(d.sleepDebtMinutes);
+          if (debt > 0) {
+            const amount = [debt >= 60 && Math.floor(debt / 60) + ' 小时', debt % 60 && debt % 60 + ' 分钟'];
+            mainText.append(el('div', 'cp-pill gold', '还欠 ' + amount.filter(Boolean).join(' ') + ' 睡眠'));
+          }
           main.append(ring, mainText);
           hero.append(main);
 
@@ -768,6 +837,364 @@ export default {
           }
           card.append(notice);
           return card;
+        }
+
+        function libraryButton(label, onClick) {
+          const button = el('button', 'cp-chip', label);
+          button.type = 'button';
+          button.onclick = onClick;
+          return button;
+        }
+
+        function libraryField(tag, label) {
+          const field = el(tag, 'cp-input');
+          field.setAttribute('aria-label', label);
+          field.required = true;
+          return field;
+        }
+
+        function addOption(field, value, text) {
+          const option = el('option', '', text);
+          option.value = String(value);
+          field.append(option);
+        }
+
+        async function openLibrary(id, scrollTop = 0, message = '') {
+          const card = section(libraryLabels[id]);
+          const content = el('div', 'cp-empty', '正在读取…');
+          card.append(content);
+          libraryView.replaceChildren(card);
+          try {
+            // 操作尚未落盘就切走再切回时，等写完再读，避免显示过期状态。
+            const pending = libraryUpdates.get(id);
+            if (pending) await pending.catch(() => {});
+            if (card.parentNode !== libraryView) return;
+            const rows = await ctx.invoke(id);
+            if (card.parentNode !== libraryView) return;
+            if (id === 'expressions' || id === 'selfies') {
+              content.className = '';
+              content.replaceChildren();
+              renderSharing(content, id, rows, scrollTop, message);
+              return;
+            }
+            const books = id === 'works';
+            if (!rows?.length) {
+              content.textContent = books ? '鱼鱼闲时写下第一份手稿后，就能在这里翻阅每一稿。'
+                : '整理记忆时，鱼鱼会记下私聊里日期明确的第一次，比如「昨天我们第一次一起看视频」。';
+              return;
+            }
+            content.replaceChildren();
+            if (books) renderShelf(content, rows);
+            else renderAnniversaries(content, rows, scrollTop);
+          } catch (error) {
+            content.className = 'cp-err';
+            content.replaceChildren(doc.createTextNode('读取失败，' + error.message + ' '),
+              libraryButton('重试', () => openLibrary(id)));
+          }
+        }
+
+        function workTime(at) {
+          const time = new Date(at);
+          return Number.isFinite(time.getTime()) ? time.toLocaleString('zh-CN', { hour12: false }) : '';
+        }
+
+        function renderShelf(shelf, works) {
+          shelf.className = 'cp-shelf';
+          const list = el('div', 'cp-books');
+          const reader = el('div', 'cp-reader');
+          const status = { writing: '创作中', paused: '暂搁', finished: '已完成' };
+          shelf.append(list, reader);
+          async function read(book, button) {
+            for (const item of list.children) item.setAttribute('aria-pressed', String(item === button));
+            const page = el('div', 'cp-empty', '正在翻开…');
+            reader.replaceChildren(page);
+            try {
+              const work = await ctx.invoke('work', [book.id]);
+              if (page.parentNode !== reader) return;
+              if (!work) {
+                page.textContent = '这部作品已不在书架上，请重新打开书架。';
+                return;
+              }
+              reader.replaceChildren(el('h3', 'cp-name', work.title));
+              if (work.progress) reader.append(el('div', 'cp-progress', '上次进度 · ' + work.progress));
+              if (!work.chapters?.length) {
+                reader.append(el('div', 'cp-empty', '还没有章节。'));
+                return;
+              }
+              const toolbar = el('div', 'cp-toolbar');
+              const chapter = libraryField('select', '章节');
+              const version = libraryField('select', '稿次');
+              const time = el('div', 'cp-sub');
+              const body = el('div', 'cp-journal-text cp-draft');
+              toolbar.append(chapter, version);
+              reader.append(toolbar, time, body);
+              // 最近一次动笔也可能是在修订前文。
+              let latest = 0;
+              work.chapters.forEach((part, i) => {
+                addOption(chapter, i, (i + 1) + ' · ' + part.title);
+                const at = Date.parse(part.drafts?.at(-1)?.at);
+                if (at >= latest) {
+                  latest = at;
+                  chapter.selectedIndex = i;
+                }
+              });
+              version.onchange = () => {
+                const draft = work.chapters[chapter.value].drafts?.[version.value];
+                time.textContent = draft ? '更新于 ' + workTime(draft.at) : '';
+                body.textContent = draft?.text || '这一章还没有正文。';
+                body.scrollTop = 0;
+              };
+              chapter.onchange = () => {
+                const drafts = work.chapters[chapter.value].drafts || [];
+                version.replaceChildren();
+                drafts.forEach((_, i) => addOption(version, i, '第 ' + (i + 1) + ' 稿'));
+                version.hidden = !drafts.length;
+                version.selectedIndex = drafts.length - 1;
+                version.onchange();
+              };
+              chapter.onchange();
+            } catch (error) {
+              page.className = 'cp-err';
+              page.textContent = '手稿读取失败，请重新选择作品。' + error.message;
+            }
+          }
+          for (const book of works) {
+            const item = el('button', 'cp-book');
+            item.type = 'button';
+            item.append(el('b', '', book.title),
+              el('span', 'cp-sub', (status[book.status] || '手稿') + ' · ' + book.chapterCount + ' 章'),
+              el('span', 'cp-sub', workTime(book.updatedAt)));
+            item.onclick = () => read(book, item);
+            list.append(item);
+          }
+          void read(works[0], list.firstChild);
+        }
+
+        function renderAnniversaries(list, days, scrollTop) {
+          list.className = 'cp-dates';
+          let saving = false;
+          for (const day of days) {
+            const row = el('div', day.ignored ? 'cp-date muted' : 'cp-date');
+            const actions = el('div', 'cp-row');
+            const error = el('div', 'cp-err');
+            error.setAttribute('role', 'alert');
+            row.append(el('time', '', day.date), el('strong', '', day.title), actions);
+            list.append(row, error);
+            async function update(patch) {
+              if (saving) return;
+              saving = true;
+              list.inert = true;
+              error.textContent = '';
+              try {
+                await ctx.invoke('anniversaryUpdate', [{ id: day.id, ...patch }]);
+                if (libraryView.contains(list)) await openLibrary('anniversaries', list.scrollTop);
+              } catch (err) {
+                error.textContent = '未保存，' + err.message;
+              } finally {
+                saving = false;
+                list.inert = false;
+              }
+            }
+            function editor(action) {
+              list.querySelector('form')?.remove();
+              error.textContent = '';
+              const form = el('form', 'cp-toolbar');
+              const merge = action === 'merge';
+              const submit = el('button', 'cp-chip on', merge ? '确认合并' : '保存');
+              submit.type = 'submit';
+              let patch;
+              if (merge) {
+                const target = libraryField('select', '保留的纪念日');
+                addOption(target, '', '选择要保留的纪念日');
+                for (const other of days) {
+                  if (other.id !== day.id && !other.ignored) addOption(target, other.id, other.date + ' · ' + other.title);
+                }
+                form.append(el('div', 'cp-sub', '合并后仅保留所选纪念日的名称与日期。'), target);
+                patch = () => ({ action, targetId: target.value });
+              } else {
+                const title = libraryField('input', '纪念日名称');
+                title.maxLength = 50;
+                title.placeholder = '纪念日名称';
+                title.value = day.title;
+                const date = libraryField('input', '纪念日日期');
+                date.type = 'date';
+                date.value = day.date;
+                form.append(title, date);
+                patch = () => ({ action, title: title.value.trim(), date: date.value });
+              }
+              form.append(submit, libraryButton('取消', () => {
+                form.remove();
+                error.textContent = '';
+              }));
+              form.onsubmit = event => {
+                event.preventDefault();
+                void update(patch());
+              };
+              row.append(form);
+              form.querySelector('.cp-input').focus();
+            }
+            if (day.ignored) {
+              actions.append(el('span', 'cp-sub', '已忽略'), libraryButton('恢复', () => update({ action: 'restore' })));
+            } else {
+              actions.append(libraryButton('修正', () => editor('edit')));
+              if (days.some(other => other.id !== day.id && !other.ignored)) {
+                actions.append(libraryButton('合并', () => editor('merge')));
+              }
+              actions.append(libraryButton('忽略', () => update({ action: 'ignore' })));
+            }
+          }
+          list.scrollTop = scrollTop;
+        }
+
+        function renderSharing(panel, id, data, scrollTop, message) {
+          const learning = id === 'expressions';
+          const items = data.items || [];
+          const bar = el('div', 'cp-sharebar');
+          const notice = el('div', 'cp-sub', message);
+          notice.setAttribute('role', 'status');
+          const list = el('div', learning ? 'cp-share-list cp-phrases' : 'cp-share-list');
+          const pending = items.filter(item => item.status === 'pending').length;
+          const summary = learning
+            ? pending + ' 条待采纳 · ' +
+              items.filter(item => item.status === 'active').length + ' 条已采纳'
+            : '共 ' + items.length + ' 张' + (pending ? ' · ' + pending + ' 张待分享' : '');
+          const controls = el('div', 'cp-row');
+          bar.append(el('div', 'cp-sub', summary), controls);
+          if (learning && data.enabled && !data.reason) {
+            const scan = libraryButton('查找新习惯', () => update('expressionScan'));
+            scan.classList.add('on');
+            controls.append(scan);
+          }
+          controls.append(libraryButton('刷新', () => openLibrary(id, list.scrollTop)));
+          panel.append(bar);
+          if (!data.enabled) {
+            panel.append(el('div', 'cp-share-note', learning
+              ? '表达学习已关闭，仍可管理已有习惯。在设置的「表达与自拍」中开启后，已采纳的习惯才会用于对话。'
+              : '自拍已关闭。已有照片仍可查看，请在设置的「表达与自拍」中开启。'));
+          } else if (!learning && !data.ready) {
+            panel.append(el('div', 'cp-share-note', (data.reason || '自拍暂不可用') + ' · 请检查设置中的「表达与自拍」。'));
+          }
+          if (learning && (data.reason || data.notice)) panel.append(el('div', 'cp-share-note', data.reason || data.notice));
+          panel.append(notice, list);
+          if (!items.length) {
+            list.append(el('div', 'cp-empty', learning ? '还没有发现可学习的表达习惯。' : '相册里还没有照片。'));
+          } else if (learning) {
+            for (const item of items) list.append(expressionCard(item, update));
+          } else {
+            renderPhotos(list, items, update);
+          }
+          list.scrollTop = scrollTop;
+
+          async function update(method, patch) {
+            if (!libraryView.contains(panel) || libraryUpdates.has(id)) return;
+            const scan = method === 'expressionScan';
+            const task = Promise.resolve().then(() => scan ? ctx.invoke(method) : ctx.invoke(method, [patch]));
+            libraryUpdates.set(id, task);
+            panel.inert = true;
+            notice.className = 'cp-sub';
+            notice.textContent = scan ? '正在查找新习惯…' : '正在保存…';
+            try {
+              const result = await task;
+              if (libraryView.contains(panel)) {
+                const info = scan ? '本次新增 ' + result + ' 条习惯。' : '';
+                void openLibrary(id, scan ? 0 : list.scrollTop, info);
+              }
+            } catch (error) {
+              notice.className = 'cp-err';
+              notice.textContent = error.message || '操作失败，请刷新后重试。';
+            } finally {
+              libraryUpdates.delete(id);
+              panel.inert = false;
+            }
+          }
+        }
+
+        function expressionCard(item, update) {
+          const status = { pending: '待采纳', active: '已采纳', disabled: '已停用' };
+          const card = el('article', 'cp-phrase');
+          const head = el('div', 'cp-row');
+          head.append(el('strong', '', item.title),
+            el('span', item.status === 'active' ? 'cp-pill' : 'cp-pill gold', status[item.status]));
+          const examples = el('details');
+          examples.append(el('summary', '', item.source + ' · 出现 ' + item.count + ' 次 · 例句'));
+          for (const example of item.examples) examples.append(el('blockquote', '', example));
+          if (!item.examples.length) examples.append(el('div', 'cp-sub', '暂无例句。'));
+          const actions = el('div', 'cp-row');
+          const change = action => update('expressionUpdate', { id: item.id, action });
+          if (item.status === 'pending') {
+            const adopt = libraryButton('采纳', () => change('adopt'));
+            adopt.classList.add('on');
+            actions.append(adopt);
+          }
+          actions.append(item.status === 'disabled'
+            ? libraryButton('恢复', () => change('restore'))
+            : libraryButton('停用', () => change('disable')));
+          card.append(head, el('div', 'cp-sub', item.context), el('div', '', item.advice), examples, actions);
+          return card;
+        }
+
+        function renderPhotos(list, items, update) {
+          const status = { saved: '已保存', pending: '待分享', sent: '已分享', failed: '分享失败', uncertain: '结果未知' };
+          let closePreview;
+          for (const item of items) {
+            const row = el('article', 'cp-photo');
+            const pending = item.status === 'pending';
+            const warning = item.status === 'failed' || item.status === 'uncertain';
+            const badge = el('span', 'cp-pill' + (pending ? ' gold' : warning ? ' cp-alert' : ''), status[item.status]);
+            const info = el('div', 'cp-photo-info');
+            info.append(el('strong', '', item.caption || '自拍'), el('time', 'cp-sub', workTime(item.at)));
+            if (pending && item.dueAt) info.append(el('div', 'cp-sub', '预计分享于 ' + workTime(item.dueAt)));
+            const actions = el('div', 'cp-row');
+            const view = libraryButton('看照片', preview);
+            view.setAttribute('aria-expanded', 'false');
+            actions.append(view);
+            const change = action => update('selfieUpdate', { id: item.id, action });
+            if (pending) actions.append(libraryButton('取消分享', () => change('cancel')));
+            actions.append(libraryButton('删除', () => {
+              list.querySelector('.cp-photo-confirm')?.remove();
+              const prompt = el('div', 'cp-photo-confirm cp-row');
+              const remove = libraryButton('确认删除', () => change('delete'));
+              remove.classList.add('on');
+              const keep = libraryButton('保留', () => prompt.remove());
+              const warning = pending ? '删除本地照片会同时取消待分享的预约，照片无法恢复。' : '删除这张本地照片后无法恢复。';
+              prompt.append(el('span', '', warning), remove, keep);
+              row.append(prompt);
+              keep.focus();
+            }));
+            row.append(info, badge, actions);
+            list.append(row);
+
+            async function preview() {
+              const open = view.getAttribute('aria-expanded') === 'true';
+              closePreview?.();
+              if (open) return;
+              const frame = el('div', 'cp-photo-preview', '正在读取照片…');
+              row.append(frame);
+              view.textContent = '收起';
+              view.setAttribute('aria-expanded', 'true');
+              closePreview = () => {
+                frame.remove();
+                view.textContent = '看照片';
+                view.setAttribute('aria-expanded', 'false');
+                closePreview = null;
+              };
+              try {
+                const url = await ctx.invoke('selfieImage', [item.id]);
+                if (!libraryView.contains(frame)) return;
+                if (!/^data:image\/(?:png|jpe?g|webp);base64,/i.test(url)) {
+                  frame.textContent = '无法显示这张照片。';
+                  return;
+                }
+                const image = el('img');
+                image.alt = item.caption || '自拍';
+                image.onerror = () => { frame.textContent = '无法显示这张照片。'; };
+                image.src = url;
+                frame.replaceChildren(image);
+              } catch (error) {
+                frame.textContent = '无法显示照片。' + (error.message || '');
+              }
+            }
+          }
         }
 
         function makeMemoryView() {

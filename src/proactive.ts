@@ -32,7 +32,7 @@ export interface GateResult {
 export function evaluate(input: GateInput): GateResult {
   const { cfg, state, now, tz } = input;
   if (!cfg.proactiveEnabled) return { ok: false, blockedBy: '主动联系已关闭', code: 'off' };
-  if (state.sleeping) return { ok: false, blockedBy: '在睡觉', code: 'sleep' };
+  if (state.sleeping || Date.parse(state.restUntil) > now.getTime()) return { ok: false, blockedBy: '在睡觉', code: 'sleep' };
   const p = localParts(now, tz);
   if (inWindow(p.minutes, cfg.quietStart, cfg.quietEnd)) return { ok: false, blockedBy: '免打扰时段', code: 'quiet' };
   const cap = Math.max(0, Number(cfg.proactiveDailyCap) || 0);

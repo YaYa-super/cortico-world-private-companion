@@ -47,10 +47,15 @@ const EVENTS: EventDescribe[] = [
   },
 
   {
+    type: 'companion.gomoku',
+    description: { zh: '私人五子棋对局的新回合或聊天。', en: 'A move or chat in a private Gomoku game.' },
+    trigger: 'flush',
+  },
+  {
     type: 'qq.message',
     description: {
-      zh: 'QQ 私聊或群聊入站消息；私聊/被@直接唤醒，普通群聊进 utility。',
-      en: 'Incoming QQ message; direct chats/mentions wake immediately.',
+      zh: 'QQ 私聊或群聊消息。群里直接提及、引用自己的消息优先，面向全群的求助有冷却。',
+      en: 'QQ messages. Direct mentions and replies take priority over group requests.',
     },
     trigger: 'flush',
   },

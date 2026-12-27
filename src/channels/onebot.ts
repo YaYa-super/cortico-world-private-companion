@@ -8,6 +8,7 @@ import { WebSocket } from 'ws';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ChannelMediaStore } from './media-store.ts';
+import { addressedToBot } from '../group-chat.ts';
 
 export type OneBotState = 'disabled' | 'connecting' | 'online' | 'offline' | 'error';
 
@@ -60,6 +61,8 @@ export interface OneBotMessage {
   filePaths: string[];
   voicePaths: string[];
   replyTo: string;
+  replyUserId?: string;
+  selfId?: string;
   quote: string;
 }
 
@@ -68,10 +71,13 @@ function textOfSegments(raw: unknown): { mentions: string[]; text: string; image
   if (typeof raw === 'string') {
     // OneBot 字符串格式只识别 CQ 段，普通文本里的 @号码 不唤醒。
     for (const match of raw.matchAll(/\[CQ:at,([^\]]+)\]/g)) {
-      const id = match[1].split(',').find(part => /^qq=\d+$/.test(part));
+      const id = match[1].split(',').find(part => /^qq=(?:\d+|all)$/.test(part));
       if (id) mentions.push(id.slice(3));
     }
-    return { mentions, text: raw.trim(), images: [], files: [], voices: [], replyTo: '' };
+    const replies = [...raw.matchAll(/\[CQ:reply,([^\]]+)\]/g)];
+    const replyTo = replies.length === 1
+      ? replies[0][1].split(',').find(part => /^id=-?\d+$/.test(part))?.slice(3) ?? '' : '';
+    return { mentions, text: raw.trim(), images: [], files: [], voices: [], replyTo };
   }
   if (!Array.isArray(raw)) return { mentions, text: '', images: [], files: [], voices: [], replyTo: '' };
   const parts: string[] = [];
@@ -100,11 +106,11 @@ function textOfSegments(raw: unknown): { mentions: string[]; text: string; image
       if (url) voices.push(url);
       parts.push('[语音]');
     } else if (segment.type === 'reply') {
-      replyTo = asString(data.id);
+      replyTo = replyTo || !/^-?\d+$/.test(String(data.id)) ? 'ambiguous' : String(data.id);
       parts.push('[引用]');
     } else if (segment.type === 'at') {
       const qq = String(data.qq ?? '');
-      if (/^\d+$/.test(qq)) mentions.push(qq);
+      if (/^(?:\d+|all)$/.test(qq)) mentions.push(qq);
       if (qq) parts.push(`@${qq}`);
     } else if (segment.type === 'face') {
       parts.push('[表情]');
@@ -123,6 +129,7 @@ export function parseMessagePayload(payload: Record<string, unknown>): OneBotMes
     groupId: String(payload.group_id ?? ''),
     nickname: asString(sender.card) || asString(sender.nickname) || String(payload.user_id ?? ''),
     messageId: String(payload.message_id ?? ''),
+    selfId: String(payload.self_id ?? ''),
     mentions: parsed.mentions,
     text: parsed.text,
     images: parsed.images,
@@ -168,6 +175,7 @@ export class OneBotChannel {
   private stopped = true;
   private events: OneBotEvent[] = [];
   private messages: OneBotMessage[] = [];
+  private sentGroups = new Map<string, string>();
   onMessage: ((message: OneBotMessage) => void | Promise<void>) | null = null;
   private echoSeq = 0;
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
@@ -246,8 +254,11 @@ export class OneBotChannel {
     return this.events.slice(-Math.max(1, Math.min(50, limit))).reverse();
   }
 
-  recentMessages(limit = 12): OneBotMessage[] {
-    return this.messages.slice(-Math.max(1, Math.min(50, limit))).reverse();
+  recentMessages(limit = 12, groupId?: string): OneBotMessage[] {
+    const account = this.messages.filter(m => !m.selfId || m.selfId === this.statusExtra.selfId);
+    const rows = groupId === undefined ? account : account.filter(m => groupId
+      ? m.messageType === 'group' && m.groupId === groupId : m.messageType === 'private');
+    return rows.slice(-Math.max(1, Math.min(50, limit))).reverse();
   }
 
   mediaList(limit = 20): ReturnType<ChannelMediaStore['list']> {
@@ -329,32 +340,56 @@ export class OneBotChannel {
       : this.call('send_private_msg', { user_id: targetId, message });
   }
 
-  /** 引用消息可能不在最近 100 条里；向 OneBot 反查原消息，取回昵称和正文。 */
-  private async quoteFor(messageId: string, fallback = ''): Promise<string> {
-    const id = messageId.trim();
-    if (!id) return fallback;
-    const local = this.findMessage(id);
-    if (local) return `${local.nickname}：${local.text.slice(0, 200)}`;
+  /** 只信本账号、本会话内的成功回执或经 OneBot 核实的原消息，引用正文不能用来证明身份。 */
+  private async resolveQuote(message: OneBotMessage): Promise<void> {
+    const id = message.replyTo;
+    if (!/^-?\d+$/.test(id)) return;
+    const self = this.statusExtra.selfId || message.selfId;
+    const group = message.messageType === 'group';
+    const sent = group && self && this.sentGroups.get(self + ':' + message.groupId + ':' + id);
+    if (typeof sent === 'string' && self) {
+      message.replyUserId = self;
+      if (sent) message.quote = '自己：' + sent;
+      return;
+    }
+    const local = this.messages.find(m => m.messageId === id && m.messageType === message.messageType
+      && (!m.selfId || m.selfId === self) && (group ? m.groupId === message.groupId : m.userId === message.userId));
+    if (local) {
+      message.replyUserId = local.userId;
+      message.quote = local.nickname + '：' + local.text.slice(0, 200);
+      return;
+    }
     try {
-      const response = await this.call('get_msg', { message_id: Number(id) || id }, 8_000) as Record<string, unknown>;
+      const response = await this.call('get_msg', { message_id: Number.isSafeInteger(Number(id)) ? Number(id) : id }, 4_000) as Record<string, unknown>;
       const data = response.data && typeof response.data === 'object' ? response.data as Record<string, unknown> : {};
-      const parsed = textOfSegments(data.message);
       const sender = data.sender && typeof data.sender === 'object' ? data.sender as Record<string, unknown> : {};
+      const author = String(sender.user_id ?? data.user_id ?? '');
+      if (String(data.message_id) !== id || !author || (data.user_id != null && String(data.user_id) !== author)) return;
+      if (data.message_type && data.message_type !== message.messageType) return;
+      if (group) {
+        if (!message.groupId || String(data.group_id) !== message.groupId) return;
+      } else if (data.group_id || !(author === message.userId || (author === self && String(data.target_id) === message.userId))) return;
+      message.replyUserId = author;
+      const parsed = textOfSegments(data.message);
       const nickname = asString(sender.card) || asString(sender.nickname) || String(data.user_id ?? '') || '对方';
       const quotedText = parsed.text.replace(/^\[引用\]\s*/, '').trim();
-      if (quotedText) return `${nickname}：${quotedText.slice(0, 200)}`;
+      if (quotedText) message.quote = `${nickname}：${quotedText.slice(0, 200)}`;
     } catch { /* 反查失败就保留占位 */ }
-    return fallback;
   }
 
-  findMessage(messageId: string): OneBotMessage | null {
+  findMessage(messageId: string, groupId?: string): OneBotMessage | null {
     const id = messageId.trim();
     if (!id) return null;
-    return this.messages.find((message) => message.messageId === id) ?? null;
+    const matches = this.messages.filter(m => m.messageId === id && (!m.selfId || m.selfId === this.statusExtra.selfId) && (groupId === undefined
+      || (m.messageType === 'group' && m.groupId === groupId)));
+    const first = matches[0];
+    if (!first || matches.some(m => m.messageType !== first.messageType || m.groupId !== first.groupId
+      || m.userId !== first.userId)) return null;
+    return first;
   }
 
-  async reply(messageId: string, text: string): Promise<unknown> {
-    const original = this.findMessage(messageId);
+  async reply(messageId: string, text: string, groupId?: string): Promise<unknown> {
+    const original = this.findMessage(messageId, groupId);
     if (!original) throw new Error('没有找到被引用的消息');
     const message = [
       { type: 'reply', data: { id: original.messageId } },
@@ -416,7 +451,19 @@ export class OneBotChannel {
         this.pending.delete(echo);
         reject(new Error(`OneBot action 超时：${action}`));
       }, timeoutMs);
-      this.pending.set(echo, { resolve, reject, timer });
+      this.pending.set(echo, { resolve: result => {
+        if (action === 'send_group_msg' || (action === 'send_msg' && params.group_id)) {
+          const response = result as { data?: { message_id?: string | number } };
+          const id = response.data?.message_id;
+          const self = this.statusExtra.selfId;
+          if (self && params.group_id && id != null && /^-?\d+$/.test(String(id))) {
+            const key = self + ':' + params.group_id + ':' + id;
+            this.sentGroups.set(key, textOfSegments(params.message).text.slice(0, 200));
+            if (this.sentGroups.size > 200) this.sentGroups.delete(this.sentGroups.keys().next().value!);
+          }
+        }
+        resolve(result);
+      }, reject, timer });
       this.socket?.send(JSON.stringify({ action, params, echo }));
     });
   }
@@ -487,7 +534,9 @@ export class OneBotChannel {
             clearTimeout(pending.timer);
             this.pending.delete(payload.echo);
             if (payload.status === 'failed' || payload.retcode) {
-              pending.reject(new Error(asString(payload.wording, asString(payload.message, 'OneBot action 失败'))));
+              const error = new Error(asString(payload.wording, asString(payload.message, 'OneBot action 失败')));
+              error.name = 'OneBotRejected';
+              pending.reject(error);
             } else {
               pending.resolve(payload);
             }
@@ -502,12 +551,19 @@ export class OneBotChannel {
         if (type === 'message') {
           const message = parseMessagePayload(payload);
           if (!this.accepts(message)) return;
-          if (message.replyTo) message.quote = await this.quoteFor(message.replyTo);
+          const self = this.statusExtra.selfId || message.selfId || '';
+          if (self && message.selfId && self !== message.selfId) return;
+          if (!this.statusExtra.selfId && /^\d+$/.test(self)) this.statusExtra.selfId = self;
+          if (message.userId === self || (message.messageType === 'group' && !/^\d+$/.test(message.groupId))) return;
+          message.selfId = self;
+          if (message.replyTo) await this.resolveQuote(message);
           if (this.socket !== socket) return;
           this.messages.push(message);
           if (this.messages.length > 100) this.messages = this.messages.slice(-100);
           this.pushEvent({ at: this.lastEventAt, type, detail: this.describeEvent(payload, message) });
-          await Promise.all([this.captureImages(message), this.captureAttachments(message)]);
+          if (message.messageType === 'private' || addressedToBot(message, self)) {
+            await Promise.all([this.captureImages(message), this.captureAttachments(message)]);
+          }
           if (this.socket !== socket) return;
           try { await this.onMessage?.(message); } catch { /* 回调失败不影响连接 */ }
           return;

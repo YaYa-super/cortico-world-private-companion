@@ -10,6 +10,7 @@ import {
   agendaText, moodLabel, type CompanionState,
 } from './state.ts';
 import { formatLocal, localParts } from './time.ts';
+import { sleepDebtHint } from './sleep-debt.ts';
 
 export interface ContextInput {
   state: CompanionState;
@@ -33,6 +34,8 @@ export function buildContextText(input: ContextInput): string {
   lines.push(
     `状态：精力 ${Math.round(state.energy)}/100 · 心情 ${moodLabel(state.mood)} · 在${state.location} · 正在${state.activity}`,
   );
+  const fatigue = sleepDebtHint(state.sleepDebtMinutes);
+  if (fatigue) lines.push(`你自己的感受：${fatigue}不用主动提起，也别归咎于对方。`);
   if (state.agenda.length) lines.push(`今日：${agendaText(state.agenda, p)}`);
   const rel = profileText(profile, input.profileKey ?? MAIN_KEY);
   if (rel) lines.push(`关系：${rel}`);
@@ -62,6 +65,7 @@ export function contextSignature(input: ContextInput): string {
     energyBand,
     moodLabel(state.mood),
     state.sleeping,
+    sleepDebtHint(state.sleepDebtMinutes),
     Date.parse(state.restUntil) > now.getTime(),
     agendaText(state.agenda, p),
     profileText(profile, input.profileKey),
