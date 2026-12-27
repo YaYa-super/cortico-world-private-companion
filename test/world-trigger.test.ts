@@ -152,6 +152,8 @@ test('utility：记忆由头绕过刚聊过成本', () => {
 test('onebot_call 只计成功的 send_*，和桌宠同一轮只计一次', async t => {
   const w = world({ qqChannelEnabled: true }) as any;
   t.after(() => w.memoryStore.close());
+  const records: object[] = [];
+  w.host = { store: { latestCursor: () => records.length, range: () => records } };
   w.onEventsSettled([{ type: 'companion.proactive', source: 'companion' }], 'delivered');
   w.oneBot.call = async () => { throw new Error('offline'); };
   const send = (action: string, params: object) => w.toolOneBotCall({ action, params, confirm: true });
@@ -164,7 +166,9 @@ test('onebot_call 只计成功的 send_*，和桌宠同一轮只计一次', asyn
     user_id: 1, message: [{ type: 'text', data: { text: '饭吃了没' } }, { type: 'image', data: { file: 'x.jpg' } }],
   }), /成功/);
   assert.match(await send('send_group_msg', { group_id: 2, message: '群里说一句' }), /成功/);
-  w.wakeTools = [{ id: '4', name: 'pet_say', args: JSON.stringify({ script: '喵' }) }];
+  w.outputTap().onEvent({ type: 'response.output_item.added', item: { id: '4', type: 'function_call', name: 'pet_say' } });
+  records.push({ cursor: 1, type: 'desktop-pet.self', source: 'desktop-pet', contextDelivery: 'archive-only',
+    ts: new Date().toISOString(), meta: { kind: 'say' }, text: '喵' });
   w.onTurnEnded();
   assert.equal(w.state.sentTexts.at(-1).text, '饭吃了没 / 群里说一句 / 喵');
   assert.equal(w.spokenCount(), 1);
@@ -211,6 +215,308 @@ test('心跳标明是自己的念头，刚有别的主动唤醒也不额外等�
 
 const DAY = 86_400_000;
 
+function contactFixture(t: import('node:test').TestContext) {
+  t.mock.timers.enable({ apis: ['Date'], now: +NOW });
+  const w = world({ qqChannelEnabled: true, biliChannelEnabled: true, cognitionContactMode: 'send' }) as any;
+  t.after(() => w.memoryStore.close());
+  const events: any[] = [];
+  w.host = {
+    pushEvent: async (event: object) => {
+      const row = { ...event, cursor: events.length + 1, contextDelivery: 'deliver' };
+      events.push(row);
+      return row;
+    },
+    store: {
+      latestCursor: () => events.length,
+      range: ({ fromCursor = 1, toCursor = Infinity }) => events.filter(e => e.cursor >= fromCursor && e.cursor <= toCursor),
+    },
+  };
+  const candidate = (key = 'wake') => ({ key, reason: '刚醒来', source: 'body', salience: 0.95, at: new Date().toISOString() });
+  Object.assign(w.state, { sleeping: false, agenda: [], pendingTrigger: candidate() });
+  const advance = (minutes: number) => {
+    t.mock.timers.setTime(+NOW + minutes * 60_000);
+    w.refreshCognitionFeedback(new Date());
+    return w.maybeProactiveInner(new Date());
+  };
+  const settle = () => w.onEventsSettled([events.at(-1)], 'delivered');
+  const tool = (name: string) => {
+    w.outputTap().onEvent({ type: 'response.output_item.added', item: { id: 'a', type: 'function_call', name } });
+    w.outputTap().onEvent({ type: 'response.function_call_arguments.done', item_id: 'a', arguments: '{"script":"醒啦"}' });
+  };
+  return { w, advance, events, settle, tool, candidate };
+}
+
+test('普通由头唤醒后只 end_turn，三小时后也不会把鱼鱼的沉默算成主人没回', async t => {
+  const { w, advance, settle, tool } = contactFixture(t);
+  w.state.cognitionUnanswered = 1;
+  const previous = new Date(+NOW - 7 * 3_600_000).toISOString();
+  w.state.lastCognitionContactAt = previous;
+  assert.equal(await advance(0), true);
+  settle();
+  tool('end_turn');
+  w.onTurnEnded();
+  await advance(181);
+  assert.equal(w.state.cognitionUnanswered, 1);
+  assert.equal(w.state.lastCognitionContactAt, previous);
+  assert.equal(w.spokenCount(), 0);
+  assert.equal(w.countToday(), 1);
+});
+
+test('唤醒额度与实际打扰分开，沉默不增加「刚主动过」成本，真发言才增加', async t => {
+  const { w, advance, events, settle, tool } = contactFixture(t);
+  const cost = () => w.decideProactive({ key: 'meal', text: '该吃饭了', salience: 0.8, source: 'body' },
+    new Date(), { busy: false, minutesSinceUser: null }).cost;
+  const before = cost();
+  await advance(0);
+  settle();
+  tool('end_turn');
+  w.onTurnEnded();
+  assert.equal(cost(), before);
+  events.push({ type: 'companion.proactive', source: 'companion' });
+  settle();
+  w.outputTap().onEvent({ type: 'response.output_text.delta', delta: '早啊。' });
+  w.onTurnEnded();
+  assert.ok(cost() > before);
+});
+
+test('认知联系被投递后丢弃，原本的追问和等待起点不变', async t => {
+  const { w, events } = contactFixture(t);
+  w.ctx.cfg.proactiveDecision = 'gate';
+  const previous = new Date(+NOW - 3_600_000).toISOString();
+  Object.assign(w.state, { cognitionAwaitingReply: true, pendingFollowupThreadId: 'prior', lastCognitionContactAt: previous });
+  const result = await w.reviewAndSendContact({ key: 'check', text: '午后散个步', salience: 1 }, NOW, { date: '2026-11-02', minutes: 900 });
+  assert.equal(result.ok, true);
+  w.onEventsSettled(events, 'discarded');
+  assert.equal(w.state.lastCognitionContactAt, previous);
+  assert.equal(w.state.pendingFollowupThreadId, 'prior');
+});
+
+test('普通由头过期后不补发，解限仍有一次记录，状态查询与拦截一致', async t => {
+  const { w, advance, events } = contactFixture(t);
+  Object.assign(w.state, { cognitionUnanswered: 2, lastCognitionContactAt: new Date(+NOW - DAY + 130 * 60_000).toISOString() });
+  await advance(0);
+  assert.match(await w.toolProactive({}), /未回|未收/);
+  await advance(121);
+  assert.equal(w.state.pendingTrigger, null);
+  await advance(131);
+  await advance(132);
+  assert.equal(events.length, 0);
+  assert.equal(w.mindLog.tail(500).filter((e: any) => e.refs?.code === 'unanswered-cleared').length, 1);
+});
+
+test('未回应限制也适用于自动看桌面和空闲心跳，仍然允许低精力休息', async t => {
+  const { w, events, candidate } = contactFixture(t);
+  Object.assign(w.ctx.cfg, { screenEnabled: true, heartbeatEnabled: true, heartbeatMinIdleMinutes: 60 });
+  Object.assign(w.state, { pendingTrigger: null, cognitionUnanswered: 2, lastCognitionContactAt: new Date(+NOW - 4 * 3_600_000).toISOString() });
+  w.probeLastUser = () => +NOW - 7 * 3_600_000;
+  t.mock.method(Math, 'random', () => 0.01);
+  assert.equal(await w.maybeProactive(NOW), false);
+  assert.equal(events.length, 0);
+  assert.ok(!w.state.lastScreenProbeAt);
+  w.state.pendingTrigger = candidate('body:low-energy');
+  assert.equal(await w.maybeProactive(NOW), true);
+  assert.equal(w.state.activity, '打盹');
+});
+
+test('等待期间认知联系不消耗重试次数，解限后恢复，其他意图正常处理', async t => {
+  const { w, events } = contactFixture(t);
+  w.ctx.cfg.cognitionMode = 'act';
+  const item = { id: 'later', key: 'later', createdAt: NOW.toISOString(), dueAt: NOW.toISOString(),
+    action: 'contact', text: '想说件事', status: 'pending', salience: 1 };
+  Object.assign(w.state, { cognitionUnanswered: 2, lastCognitionContactAt: new Date(+NOW - DAY + 3_600_000).toISOString(),
+    intentions: [item, { ...item, id: 'note', action: 'journal' }] });
+  for (const minute of [0, 15, 30, 45]) await w.processIntentions(new Date(+NOW + minute * 60_000));
+  assert.equal(w.state.intentions[0].tries ?? 0, 0);
+  assert.equal(w.state.intentions[1].status, 'done');
+  assert.equal(w.mindLog.tail(100, 'review').filter((e: any) => e.refs?.intentionId === item.id).length, 1);
+  const later = new Date(+NOW + 3_600_000);
+  w.refreshCognitionFeedback(later);
+  await w.processIntentions(later);
+  assert.equal(events.filter(e => e.type === 'companion.proactive').length, 1);
+  assert.equal(w.state.cognitionAwaitingReply, false);
+});
+
+test('宿主只通知本插件的事件时，投递前已收到的真人消息也能排除普通回复', async t => {
+  const { w, events, advance } = contactFixture(t);
+  await advance(0);
+  events.push({ cursor: 2, ts: NOW.toISOString(), type: 'qq.message', origin: 'external', source: 'qq', senderKey: '12345', text: '早' });
+  w.onEventsSettled([events[0]], 'delivered');
+  w.outputTap().onEvent({ type: 'response.output_text.delta', delta: '早呀' });
+  w.onTurnEnded();
+  assert.equal(w.spokenCount(), 0);
+  assert.equal(w.state.cognitionAwaitingReply, false);
+});
+
+test('OneBot 单独发送图片、语音也以成功为准，记录不写入媒体数据', async t => {
+  const { w, settle, advance } = contactFixture(t);
+  await advance(0);
+  settle();
+  w.oneBot.call = async () => ({ message_id: 123 });
+  const result = await w.toolOneBotCall({ action: 'send_private_msg', confirm: true,
+    params: { user_id: 1, message: [{ type: 'image', data: { file: 'image-data' } }, { type: 'record', data: { file: 'voice-data' } }] } });
+  assert.match(result, /成功/);
+  w.onTurnEnded();
+  assert.equal(w.spokenCount(), 1);
+  assert.equal(w.state.cognitionAwaitingReply, true);
+  assert.doesNotMatch(w.state.sentTexts.at(-1).text, /image-data|voice-data/);
+});
+
+test('主动轮引用旧 QQ 消息只计成功回执，普通引用回复不计主动', async t => {
+  const { w, advance, settle } = contactFixture(t);
+  const reply = () => w.toolQqReply({ message_id: '1', text: '之前的事有进展啦' });
+  w.oneBot.reply = async () => ({ message_id: 2 });
+  await reply();
+  assert.equal(w.spokenCount(), 0);
+  await advance(0);
+  settle();
+  w.oneBot.reply = async () => { throw new Error('offline'); };
+  await reply();
+  assert.equal(w.state.cognitionAwaitingReply, false);
+  w.oneBot.reply = async () => ({ message_id: 3 });
+  await reply();
+  w.onTurnEnded();
+  assert.equal(w.state.cognitionAwaitingReply, true);
+  assert.equal(w.spokenCount(), 1);
+});
+
+test('只有本轮成功的桌宠回录才算发言，单独的工具参数、旧回录和动作不算', async t => {
+  const { w, events, settle, tool, advance } = contactFixture(t);
+  const pet = { type: 'desktop-pet.self', source: 'desktop-pet', contextDelivery: 'archive-only',
+    text: '旧气泡', ts: NOW.toISOString(), meta: { kind: 'say' } };
+  events.push({ ...pet, cursor: 1 });
+  assert.equal(await advance(0), true);
+  settle();
+  tool('pet_say');
+  events.push({ ...pet, cursor: 3, meta: { kind: 'motion' } });
+  w.onTurnEnded();
+  assert.equal(w.spokenCount(), 0);
+  assert.equal(w.state.cognitionAwaitingReply, false);
+  assert.equal(w.state.sentTexts.length, 0);
+});
+
+test('QQ 首次成功才开始等回复，第二条、收尾和中止均不重置，跨通道回复可解除', async t => {
+  const { w, events, advance, settle } = contactFixture(t);
+  await advance(0);
+  settle();
+  const send = () => w.toolQqSend({ target_id: '12345', text: '醒啦' });
+  w.oneBot.sendPrivate = async () => { throw new Error('offline'); };
+  await send();
+  assert.equal(w.state.cognitionAwaitingReply, false);
+  w.oneBot.sendPrivate = async () => ({});
+  t.mock.timers.tick(30_000);
+  await send();
+  const sent = new Date().toISOString();
+  assert.equal(w.state.lastCognitionContactAt, sent);
+  assert.equal(w.state.cognitionAwaitingReply, true);
+  t.mock.timers.tick(20_000);
+  await send();
+  w.outputTap().onAbort('cancel');
+  assert.equal(w.state.lastCognitionContactAt, sent);
+  assert.equal(w.spokenCount(), 1);
+  events.push({ cursor: 2, ts: new Date().toISOString(), type: 'qq.message', origin: 'external', source: 'qq', senderKey: '12345', text: '早' });
+  await advance(1);
+  assert.equal(w.state.cognitionAwaitingReply, false);
+});
+
+test('连续未回复时同一由头只复核一次，换由头或次数变化重评，回复后仍遵守刚聊天静默', async t => {
+  const { w, advance, events, candidate } = contactFixture(t);
+  Object.assign(w.state, { cognitionUnanswered: 2, lastCognitionContactAt: new Date(+NOW - 7 * 3_600_000).toISOString() });
+  const reviews = () => w.mindLog.tail(500).filter((e: any) => e.refs?.code === 'unanswered');
+  for (let i = 0; i < 60; i++) await advance(i);
+  assert.equal(reviews().length, 1);
+  assert.equal(w.state.lastProactiveDecision.at, NOW.toISOString());
+  w.state.cognitionUnanswered = 3;
+  await advance(60);
+  assert.equal(reviews().length, 2);
+  w.state.pendingTrigger = candidate('other');
+  await advance(61);
+  assert.equal(reviews().length, 3);
+  assert.equal(events.length, 0);
+  events.push({ cursor: 1, ts: new Date().toISOString(), type: 'qq.message', origin: 'external', source: 'qq', senderKey: '12345', text: '在呢' });
+  assert.equal(await advance(62), false);
+  assert.equal(w.state.cognitionUnanswered, 0);
+  assert.equal(await advance(63), false);
+  assert.equal(w.mindLog.tail(500).filter((e: any) => e.refs?.code === 'unanswered-cleared').length, 1);
+  assert.equal(await advance(80), true);
+});
+
+test('等回复期间已到期的视频分享不重复改排期，24 小时限制解除可再评估', async t => {
+  const { w, advance, settle } = contactFixture(t);
+  const dueAt = NOW.toISOString();
+  Object.assign(w.state, { cognitionUnanswered: 2, pendingTrigger: null,
+    lastCognitionContactAt: new Date(+NOW - DAY + 20 * 60_000).toISOString(),
+    biliWatchReviews: [{ id: 'video1', bvid: 'BV1xx411c7mD', title: '雪', at: dueAt, dueAt }] });
+  for (let i = 0; i < 20; i++) await advance(i);
+  assert.equal(w.state.biliWatchReviews[0].dueAt, dueAt);
+  assert.equal(await advance(20), true);
+  assert.ok(w.state.biliWatchReviews[0].offeredAt);
+  settle();
+  w.outputTap().onEvent({ type: 'response.output_text.delta', delta: '看看下雪了 BV1xx411c7mD' });
+  w.onTurnEnded();
+  assert.equal(w.state.biliWatchReviews.length, 0);
+  assert.equal(w.mindLog.tail(500).filter((e: any) => e.refs?.code === 'unanswered-cleared').length, 1);
+});
+
+test('从旧版加载时只撤销最后一次空唤醒造成的误计，不清空真实联系，重载不重复扣减', t => {
+  const { w } = contactFixture(t);
+  const sent = new Date(+NOW - 8 * 3_600_000).toISOString();
+  const empty = new Date(+NOW - 4 * 3_600_000).toISOString();
+  Object.assign(w.state, { sentTexts: [{ at: sent, reason: '约定', text: '早安' }],
+    spokenToday: { day: '2026-11-02', count: 1 }, lastCognitionContactAt: empty, lastProactiveAt: empty,
+    lastCognitionContactText: '醒来', lastProactiveReason: '醒来', cognitionUnanswered: 2 });
+  w.save(true);
+  w.load();
+  assert.equal(w.state.cognitionUnanswered, 1);
+  assert.equal(w.state.lastCognitionContactAt, sent);
+  assert.equal(w.state.lastCognitionContactText, '约定');
+  assert.equal(w.state.cognitionAwaitingReply, false);
+  w.save(true);
+  w.load();
+  assert.equal(w.state.cognitionUnanswered, 1);
+  assert.equal(w.spokenCount(), 1);
+});
+
+test('旧版唤醒后确实发送过的消息保留等待，未确认的桌宠语音不能续期', t => {
+  const { w, events, settle, tool } = contactFixture(t);
+  const sent = new Date(+NOW - 60_000).toISOString();
+  const wake = new Date(+NOW - 120_000).toISOString();
+  Object.assign(w.state, { sentTexts: [{ at: sent, reason: '约定', text: '早安' }],
+    spokenToday: { day: '2026-11-02', count: 1 }, lastCognitionContactAt: wake, lastProactiveAt: wake,
+    lastCognitionContactText: '约定', lastProactiveReason: '约定', cognitionAwaitingReply: true });
+  w.save(true);
+  w.load();
+  assert.equal(w.state.cognitionAwaitingReply, true);
+  events.push({ type: 'companion.proactive', source: 'companion' });
+  settle();
+  tool('sovits_speak');
+  w.onTurnEnded();
+  assert.equal(w.spokenCount(), 1);
+});
+
+test('旧版没有任何发言的空记录不再拦截，缺失历史的旧档保守保留', t => {
+  const { w } = contactFixture(t);
+  const empty = new Date(+NOW - 4 * 3_600_000).toISOString();
+  Object.assign(w.state, { sentTexts: undefined, lastCognitionContactAt: empty, lastProactiveAt: empty, cognitionUnanswered: 2 });
+  w.save(true);
+  w.load();
+  assert.equal(w.state.cognitionUnanswered, 2);
+  w.state.sentTexts = [];
+  w.save(true);
+  w.load();
+  assert.equal(w.state.cognitionUnanswered, 0);
+  assert.equal(w.state.lastCognitionContactAt, '');
+});
+
+test('离线超过一天再回来清除等待，不会清零后又算一次超时', t => {
+  const { w } = contactFixture(t);
+  Object.assign(w.state, { cognitionAwaitingReply: true, cognitionUnanswered: 1, pendingFollowupThreadId: 'old',
+    lastCognitionContactAt: new Date(+NOW - DAY - 1000).toISOString() });
+  w.refreshCognitionFeedback(NOW);
+  assert.equal(w.state.cognitionUnanswered, 0);
+  assert.equal(w.state.cognitionAwaitingReply, false);
+  assert.equal(w.state.pendingFollowupThreadId, '');
+});
+
 function threadFixture(t: import('node:test').TestContext, due?: string) {
   t.mock.timers.enable({ apis: ['Date'], now: +NOW - 10 * DAY });
   const w = world() as any;
@@ -243,6 +549,14 @@ function threadFixture(t: import('node:test').TestContext, due?: string) {
   }
   return { w, id, schedule, wake, finish };
 }
+
+test('未回应期间不反复挑选长期话头，解除后仍可找到到期约定', t => {
+  const { w, id, schedule } = threadFixture(t, NOW.toISOString());
+  w.state.cognitionUnanswered = 2;
+  assert.equal(schedule(0), null);
+  w.state.cognitionUnanswered = 0;
+  assert.equal(schedule(0)?.threadId, id);
+});
 
 test('连续主动沉默 2、3、4 次后分别退让 2、4、7 天，实际发言后恢复', async t => {
   const { w, id, schedule, wake, finish } = threadFixture(t);

@@ -186,12 +186,19 @@ export function computeUtility(input: UtilityInput): UtilityResult {
             ? 'busy'
             : 'low-value';
 
-  const topCost = [...terms].filter((term) => term.value < 0).sort((a, b) => a.value - b.value)[0];
-  const tail = ok
-    ? ''
-    : topCost ? `，主要打扰：${topCost.label} ${Math.abs(topCost.value).toFixed(2)}` : '';
-  const reason = `值 ${score.toFixed(2)} = 由头 ${benefit.toFixed(2)} − 打扰 ${cost.toFixed(2)}`
-    + `${ok ? ' ≥ ' : ' < '}${threshold}${tail}`;
+  // 硬拦截与分数独立，不能用是否放行反推出得分是否达标。
+  const blocker = code === 'duplicate' ? '最近说过相似的话'
+    : code === 'unanswered' ? `连续 ${unanswered} 次未收到回复`
+    : code === 'quiet' ? (input.sleeping ? '正在睡觉' : '处于免打扰时段')
+    : '';
+  const verdict = blocker
+    ? `${blocker}，暂不开口，得分 ${score}，阈值 ${threshold}`
+    : `得分 ${score} ${score >= threshold ? '≥' : '<'} ${threshold}`;
+  let reason = `${verdict}（由头 ${round3(benefit)}，打扰 ${round3(cost)}）`;
+  if (!ok && !blocker) {
+    const topCost = terms.reduce((lowest, term) => term.value < lowest.value ? term : lowest);
+    if (topCost.value < 0) reason += `，主要打扰来自${topCost.label} ${Math.abs(topCost.value)}`;
+  }
 
   return {
     ok,

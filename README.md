@@ -5,7 +5,7 @@
 > 把 AstrBot 插件 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（中文名同样是「我会永远陪着你」）里
 > **“有自己的生活、会在合适的时候主动开口”** 这套机制，独立实现成 Coopanion 的 World 扩展。
 
-npm：`cortico-world-private-companion` · 当前 `0.12.4`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
+npm：`cortico-world-private-companion` · 当前 `0.12.5`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
 
 ## 致谢与来源
 
@@ -111,7 +111,7 @@ QQ 和 B站都可以单独关闭；只开记忆也完整可用，打开通道后
 ```powershell
 cd "D:\Coopanion\data\extensions"
 # package.json → dependencies 加：
-#   "cortico-world-private-companion": "^0.12.4"
+#   "cortico-world-private-companion": "^0.12.5"
 node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-frozen-lockfile
 ```
 
@@ -138,7 +138,7 @@ node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-fr
 | --- | --- | --- |
 | `enabled` | false | 世界开关（必须为 true 才挂载） |
 | `proactiveEnabled` | true | 主动联系总开关 |
-| `proactiveDailyCap` | 4 | 每日上限；0 = 不限 |
+| `proactiveDailyCap` | 4 | 每日唤醒上限，0 表示不限。面板「今日主动」单独统计实际开口轮次 |
 | `proactiveDecision` | utility | 开口决策：`utility` 效用模型 / `shadow` 只记不改行为 / `gate` 旧固定阈值 |
 | `proactiveClinginess` | 1.3 | 黏人度 0–2：越大越愿意开口；只放大由头值，不动打扰成本 |
 | `idleGateMin` | 15 | 对方刚说完话的静默窗口 |
@@ -184,7 +184,7 @@ node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-fr
 - `companion_memory_timeline` — 按 `subjectKey` 看同一件事的时间线
 - `companion_memory` — 维护：`stats` / `export` / `import` / `prune` / `forget`（import 只读 `data/private-companion/imports/` 下的 `.json`）
 - `companion_consolidate` — 夜间整理：`plan` 取材料，`apply` 提交 0-6 条记录
-- `companion_proactive` — 检查现在会不会开口、被什么拦着；`trigger` 仅供测试
+- `companion_proactive` — 检查现在会不会开口、被什么拦着，分开查看最近的唤醒由头和实际发言。`trigger` 仅供测试。`topic` 可以在主动回合里用已发出的原话补充说明隐晦的指代。
 
 ## 主动策略（直接启用）
 
@@ -194,11 +194,13 @@ node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-fr
 
 - **候选评分**：由头/记忆证据先打分，低于阈值只记 `candidate/review`，不开口；
 - **候选触发**：日程节点、醒来、低精力/低心情、到期话头、生日、节日、饭点、晚间锚点、长时间没说话、到期/临近/搁置话头、去年今天、天气变化、状态好等事件/状态变化产生候选；**不再用 90 分钟 + 抖动计时器**；
-- **未回应降速**：联系后 3 小时无回复，累计未回应；连续 2 次未回应不再联系；
-- **发送前复核**：当前日程繁忙、连续未回应、同一 thread 当天已触发、最近 24h 说过相似内容时暂缓；
-- **回执区分**：proactive 唤醒后通过主 session 输出回执记 `spoken`（真有可见正文）或 `silent`（只唤醒/只调工具），内容去重只认真正说出的正文。
+- **未回应降速**从本轮首次确认发言开始计时。3 小时没收到回复记一次，连续两次后暂停自动联系，包括试验心跳和自动看桌面。收到回复或距上次联系满 24 小时后恢复评估，仍遵守免打扰、刚聊完静默和由头有效期。
+- **短期约定**可以在 `companion_remember` 写入 `kind=thread` 时用 `details.due` 记录期限，改期用 `companion_thread`。支持带时区的 ISO 时间、本地日期和时分。只给日期就按部署时区换日。临近 24 小时内或到期的约定都能被考虑，普通搁置话头仍要等三天。
+- **发送前复核**保留免打扰、未回应限制和相似内容去重。临期时考虑过但没聊的约定，到点后当天仍可再考虑一次。是否发消息由角色决定，不能当作准点闹钟。
+- **主动发言**以主会话正常结束的可见正文、QQ 发送成功回执、桌宠或控制台的本轮消息回录为准。同轮多条只算一次。单独请求合成语音、工具失败或选择沉默都不会开始等待回复。每日唤醒额度和唤醒间隔仍然生效。
+- **等待期间**只在首次拦截、条件变化和解限时记录。相同由头暂停重复评分，已安排的视频保留原分享时间，认知联系意图保留剩余重试次数。过期的由头不会补发。
 - **审计**：心理活动里能看到 `候选/复核/主动/行动`；
-- **follow-up**：主动联系涉及未完话头时，用户回复后把话头标成“待复核”注入上下文，让模型完成/取消/更新；
+- **话题跟进**在本轮结束时核对实际发言。提到了原约定，收到回复后才交给角色复核。改聊视频时，按 BV 号、标题和观后感核对待分享记录，分不清就保留。视频作为由头交给角色考虑过一次后，即便没分享也不会反复唤醒。
 - **动作选择**：精力太低时优先去休息，而不是硬聊；
 - **实验性认知**：`cognitionMode` 默认 off，配置页和记忆面板都标「实验性」，不影响上面的正常主动。
 

@@ -27,6 +27,8 @@ export interface BiliWatchReview {
   at: string;
   dueAt: string | null;
   thought?: string;
+  /** 已经交给角色考虑过一次，仍可在后续主动发言中识别，不能反复唤醒。 */
+  offeredAt?: string;
 }
 
 /** 最近一次主动决策，面板用它画「为什么开口/没开口」的瀑布。 */
@@ -96,8 +98,13 @@ export interface CompanionState {
   /** 最近想过/记录过的念头：key → 时间（用于冷却，避免复读）。 */
   thoughtSeen: Record<string, string>;
   /** 最近真正推送过的主动正文（防跨触发/跨通道复读）。 */
-  sentTexts: Array<{ text: string; reason?: string; at: string }>;
-  /** thread id → 最近一次触发/联系的日期（YYYY-MM-DD），同一 thread 每天最多一次。 */
+  sentTexts: Array<{
+    text: string; at: string;
+    /** reason 仅用于实际话题去重，wakeReason 单独保存最初的唤醒依据。 */
+    wakeReason?: string; originThreadId?: string; originWatchId?: string;
+    reason?: string; threadId?: string; watchId?: string; bvid?: string;
+  }>;
+  /** 最近一次交给角色考虑的日期。临期考虑过但没实际提及，到期仍可再评估一次。 */
   threadDay: Record<string, string>;
   /** 没有明确期限的旧话头，按记录 id 追踪连续主动沉默。 */
   threadSilence?: Record<string, { count: number; at: string }>;

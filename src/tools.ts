@@ -119,9 +119,15 @@ export const TOOL_SPECS: ToolSpec[] = [
     name: 'companion_proactive',
     description:
       '主动开口的开关与自检。action=status 看现在会不会开口、被什么拦着；'
-      + 'action=trigger 立刻按当前状态开口一次（测试用，会跳过免打扰与间隔）。',
+      + 'action=trigger 立刻按当前状态开口一次（测试用，会跳过免打扰与间隔）。'
+      + '主动轮中若指代不清，可用 action=topic 标注已发出的原话，不发消息。',
     parameters: obj(
-      { action: { type: 'string', enum: ['status', 'trigger'] } },
+      {
+        action: { type: 'string', enum: ['status', 'trigger', 'topic'] },
+        topic: { type: 'string', enum: ['original', 'other', 'video'], description: '原约定或视频、改聊别的、指定观看记录' },
+        quote: { type: 'string', description: '本轮已发出消息中能说明话题的连续原文，3 到 80 字' },
+        watch_id: { type: 'string', description: 'video 时的观看编号，默认本次唤醒的视频' },
+      },
       ['action'],
     ),
     tags: ['read', 'flow'],
@@ -165,6 +171,13 @@ export const TOOL_SPECS: ToolSpec[] = [
         importance: { type: 'number', minimum: 0, maximum: 1, description: '有多重要，缺省 0.55' },
         tags: { type: 'array', items: { type: 'string' }, description: '可选标签；musing 表示这是自己胡思乱想的' },
         subjectKey: { type: 'string', description: '同一件事实/话头的稳定主语，例如 video-plugin；同主语会更新版本而不是新增一条' },
+        details: {
+          type: 'object', description: '写 thread 时记录约定。只填写双方明确的期限，不猜时间。',
+          properties: {
+            what: { type: 'string', description: '约定做什么' },
+            due: { type: 'string', description: '明确的当地日期 YYYY-MM-DD、当地时刻 YYYY-MM-DD HH:mm 或带时区的 ISO 时间' },
+          },
+        },
         userEmotion: {
           type: 'object',
           description: '对方当时的情绪（可选）：{ label, cause, intensity }',
@@ -216,7 +229,7 @@ export const TOOL_SPECS: ToolSpec[] = [
         action: { type: 'string', enum: ['done', 'cancel', 'update'] },
         id: { type: 'string', description: 'thread 记录 id' },
         what: { type: 'string', description: 'update 时新的内容摘要' },
-        due: { type: 'string', description: 'update 时的新的约定时间' },
+        due: { type: 'string', description: '改期时填 YYYY-MM-DD、当地时刻 YYYY-MM-DD HH:mm 或带时区的 ISO 时间' },
       },
       ['action', 'id'],
     ),

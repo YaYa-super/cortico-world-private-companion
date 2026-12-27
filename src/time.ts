@@ -54,7 +54,11 @@ export function localParts(now: Date, timeZone: string): LocalParts {
 export function startOfLocalDayMs(now: Date, timeZone: string): number {
   const p = localParts(now, timeZone);
   const [year, month, day] = p.date.split('-').map(Number);
-  const target = Date.UTC(year, month - 1, day, 0, 0, 0);
+  return localMinuteMs(Date.UTC(year, month - 1, day), timeZone);
+}
+
+/** target 用 UTC 字段表示当地日历和时分，迭代求对应的实际时间。 */
+function localMinuteMs(target: number, timeZone: string): number {
   let ts = target;
   for (let i = 0; i < 3; i += 1) {
     const q = localParts(new Date(ts), timeZone);
@@ -65,6 +69,20 @@ export function startOfLocalDayMs(now: Date, timeZone: string): number {
     ts -= diff;
   }
   return ts;
+}
+
+/** 只解析明确的日历期限。无偏移的日期、时分按部署时区解释，避免宿主系统时区改变约定。 */
+export function threadDueMs(due: string | undefined, timeZone: string): number {
+  const match = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(due?.trim() ?? '');
+  if (!match) return NaN;
+  const [, year, month, day, hour = '0', minute = '00', second = '00', fraction = '', offset] = match;
+  const date = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  const clock = `${hour.padStart(2, '0')}:${minute}`;
+  const wall = Date.parse(`${date}T${clock}:00Z`);
+  // Date.parse 会把 2 月 30 日等溢出日期自动推到下个月。
+  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 10) !== date || +second > 59) return NaN;
+  const base = offset ? Date.parse(`${date}T${clock}:00${offset}`) : localMinuteMs(wall, timeZone);
+  return base + Number(second) * 1000 + Number(fraction.slice(0, 3).padEnd(3, '0'));
 }
 
 /** "HH:MM" → 当天分钟数；格式不对返回 null。 */

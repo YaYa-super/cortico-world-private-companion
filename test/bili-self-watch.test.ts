@@ -41,6 +41,9 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}, option
     invokeBiliPanel(method: string, args: unknown[]): Promise<{ history: Array<{ bvid: string; at: string; time: string }> }>;
     oneBot: import('../src/channels/onebot.ts').OneBotChannel;
     maybeProactiveInner(now: Date): Promise<boolean>;
+    onEventsSettled(events: Event[], outcome: 'delivered'): void;
+    outputTap(): { onEvent(event: { type: string; delta: string }): void };
+    onTurnEnded(): void;
     toolBiliFrames(...args: unknown[]): Promise<unknown>;
   };
   const w = makeWorld();
@@ -685,6 +688,10 @@ for (const blocked of ['low-value', 'undelivered']) {
     try {
       assert.equal(await next.maybeProactiveInner(new Date(+NOW + 899_999)), false);
       assert.equal(await next.maybeProactiveInner(new Date(+NOW + 900_000)), true);
+      assert.ok(next.state.biliWatchReviews[0].offeredAt);
+      next.onEventsSettled([events.at(-1)!], 'delivered');
+      next.outputTap().onEvent({ type: 'response.output_text.delta', delta: NEW.bvid });
+      next.onTurnEnded();
       assert.equal(next.state.biliWatchReviews.length, 0);
       assert.equal(events.filter(e => e.type === 'companion.proactive').length, 1);
     } finally { next.memoryStore.close(); }
@@ -735,5 +742,8 @@ test('到期的视频分享可以排在普通旧话题前，不误删原候选',
   assert.equal(await w.maybeProactiveInner(NOW), true);
   assert.match(events[1].text, /想聊聊自己看过的/);
   assert.equal(w.state.pendingTrigger?.key, 'thread-stale:a');
+  w.onEventsSettled([events[1]], 'delivered');
+  w.outputTap().onEvent({ type: 'response.output_text.delta', delta: NEW.title });
+  w.onTurnEnded();
   assert.equal(w.state.biliWatchReviews.length, 0);
 });

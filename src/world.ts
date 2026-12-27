@@ -7,6 +7,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { contactTopic, type TopicHint } from './contact-topic.ts';
 import { activeInterests, idleVideoMenu, preferSubtitles, shortlist, type IdleHistory, type IdleOpportunity } from './idle-activities.ts';
 import { tmpdir } from 'node:os';
 import { execFile, spawnSync } from 'node:child_process';
@@ -54,7 +55,7 @@ import {
   MAIN_KEY, appendJournal, ensureDir, journalPath, readJournal, readJournalDay, readJson, writeJsonAtomic,
   type JournalEntry, type Profile, type ProfileMap,
 } from './store.ts';
-import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts, startOfLocalDayMs } from './time.ts';
+import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts, startOfLocalDayMs, threadDueMs } from './time.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 const TICK_MS = 60_000;
@@ -63,6 +64,7 @@ const IDLE_DECISION_TTL = 10 * 60_000;
 const IDLE_MIN_GAP = 45 * 60_000;
 const BILI_SHARE_RETRY_MS = 15 * 60_000;
 const BILI_WATCH_REVIEW_LIFETIME_MS = 12 * 3_600_000;
+const PROMISE_WINDOW_MS = 24 * 3_600_000;
 /** 两次主动之间的最小间隔（反连续打扰；不是排程计时器）。 */
 const CONTACT_GAP_MS = 30 * 60_000;
 /** 换行常量：避免补丁脚本把 \n 转义弄丢。 */
@@ -82,16 +84,19 @@ function onebotSendText(args: Record<string, unknown>): string {
   if (typeof message === 'string') return message.trim();
   if (!Array.isArray(message)) return '';
   const parts: string[] = [];
+  const media: string[] = [];
   for (const segment of message) {
     if (!segment || typeof segment !== 'object') continue;
     const seg = segment as Record<string, unknown>;
+    if (seg.type === 'image') media.push('[图片]');
+    if (seg.type === 'record') media.push('[语音]');
     if (seg.type !== 'text') continue;
     const data = seg.data && typeof seg.data === 'object'
       ? seg.data as Record<string, unknown>
       : {};
     if (typeof data.text === 'string' && data.text.trim()) parts.push(data.text.trim());
   }
-  return parts.join(' ');
+  return parts.join(' ') || media.join(' ');
 }
 
 function clampNumber(n: number, lo: number, hi: number): number {
@@ -177,6 +182,8 @@ export class CompanionWorld implements World {
   private biliNoticeInFlight = false;
   private lastMediaReminderAt = 0;
   private lastMindGate = '';
+  private unansweredPause = '';
+  private pausedContacts = new WeakMap<Intention, number>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private snapshot: SnapshotPusher | null = null;
   private lastSaveAt = 0;
@@ -189,11 +196,11 @@ export class CompanionWorld implements World {
   private tickPromise: Promise<void> | null = null;
   private weatherInFlight = false;
   /** 最近一次 proactive push 的回执跟踪：区分“唤醒”与“真的产出可见正文”。 */
-  private wakeTracking: { at: string; lastAt: string; reason: string; threadId?: string; qq: string[] } | null = null;
+  private wakeTracking: {
+    lastAt: string; reason: string; threadId?: string; watchId?: string; cursor?: number; hint?: TopicHint;
+    tools: Set<string>; qq: string[]; sentAt?: Date;
+  } | null = null;
   private wakeText = '';
-  private wakeHadTool = false;
-  /** 本轮 proactive 里的工具调用名与参数，用来识别 pet_say 这类 speak 工具。 */
-  private wakeTools: Array<{ id: string; name: string; args: string }> = [];
   private wakeReason = '';
   private pendingReviewIds: string[] = [];
   /** 用户模型渲染缓存：10 分钟或记录数变化时重算。 */
@@ -249,12 +256,64 @@ export class CompanionWorld implements World {
           agenda: Array.isArray(raw.agenda) ? (raw.agenda as AgendaItem[]) : [],
           biliWatchReviews: Array.isArray(raw.biliWatchReviews) ? raw.biliWatchReviews : [],
         };
+        if (Array.isArray(raw.sentTexts)) {
+          this.reconcileLegacyWake();
+          this.reconcilePendingTopic();
+        }
       }
       if (this.state.pendingTrigger?.key.startsWith('bili:watch:')) this.state.pendingTrigger = null;
       this.profiles = readJson<ProfileMap>(join(this.dataDir, PROFILES_FILE), {});
     } catch {
       // 读不出来就用初始状态，不阻止挂载
     }
+  }
+
+  /** 旧版会在唤醒时直接挂起等待。仅在最后一次唤醒后没有发言记录时撤回这一次误计。 */
+  private reconcileLegacyWake(): void {
+    const s = this.state;
+    if (!s.lastCognitionContactAt || s.lastCognitionContactAt !== s.lastProactiveAt
+      || (!s.cognitionAwaitingReply && !s.cognitionUnanswered) || s.pendingFollowupThreadId) return;
+    const last = s.sentTexts.at(-1);
+    const wake = Date.parse(s.lastCognitionContactAt);
+    if (!Number.isFinite(wake) || (last && !(Date.parse(last.at) < wake))) return;
+    // 旧 QQ 在工具成功时先计数，回合结束才写正文。记录不全时保守保留。
+    const today = s.spokenToday;
+    if (today && today.count > s.sentTexts.filter(item => Number.isFinite(Date.parse(item.at))
+      && localParts(new Date(item.at), this.tz()).date === today.day).length) return;
+    if (!s.cognitionAwaitingReply) s.cognitionUnanswered = Math.max(0, s.cognitionUnanswered - 1);
+    if (!last) s.cognitionUnanswered = 0;
+    s.cognitionAwaitingReply = false;
+    s.lastCognitionContactAt = last?.at ?? '';
+    s.lastCognitionContactText = last?.reason ?? '';
+    this.mind('review', '旧版最后一次唤醒没有发言，已校正等待状态', { code: 'wake-reconciled', unanswered: s.cognitionUnanswered });
+  }
+
+  /** 只校正上一轮仍在等待回复、且有明确视频证据的旧版误挂。 */
+  private reconcilePendingTopic(): void {
+    const s = this.state;
+    const last = s.sentTexts.at(-1);
+    if (!last || last.wakeReason !== undefined || !last.reason || !s.cognitionAwaitingReply
+      || !s.pendingFollowupThreadId || s.pendingFollowupAt !== last.at
+      || s.lastCognitionContactAt !== last.at || s.lastCognitionContactText !== last.reason) return;
+    const at = Date.parse(last.at);
+    const age = Date.now() - at;
+    if (!(age >= 0 && age < 3 * 3_600_000)) return;
+    const thread = this.memoryStore.openThreads().find(t => t.id === s.pendingFollowupThreadId);
+    const { watch, discussed } = contactTopic({
+      messages: last.text.split(' / '), subject: thread?.details?.what ?? thread?.text ?? last.reason,
+      watches: this.shareCandidates(at),
+    });
+    if (!watch || discussed) return;
+    last.wakeReason = last.reason;
+    last.originThreadId = s.pendingFollowupThreadId;
+    last.reason = watch.title.slice(0, 200);
+    last.watchId = watch.id;
+    last.bvid = watch.bvid;
+    s.lastCognitionContactText = last.text;
+    s.pendingFollowupThreadId = '';
+    s.pendingFollowupAt = '';
+    s.biliWatchReviews = s.biliWatchReviews.filter(item => item.id !== watch.id);
+    this.mind('review', '上一轮实际聊了视频，已解除误挂的约定追问', { code: 'contact-reconciled', watchId: watch.id });
   }
 
   private save(force = false): void {
@@ -277,7 +336,7 @@ export class CompanionWorld implements World {
     const cfg = this.cfg();
     const count = this.countToday();
     const gates = cfg.proactiveEnabled
-      ? `主动联系：开启。由生活/状态事件触发，同一由头 6 小时内不重复；免打扰 ${cfg.quietStart}-${cfg.quietEnd}；每天最多 ${cfg.proactiveDailyCap || '不限'} 次（今天已 ${count} 次）。`
+      ? `主动联系：开启。由生活/状态事件触发，同一由头 6 小时内不重复；免打扰 ${cfg.quietStart}-${cfg.quietEnd}；每天最多唤醒 ${cfg.proactiveDailyCap || '不限'} 次（今天已唤醒 ${count} 次，实际开口 ${this.spokenCount()} 次）。`
       : '主动联系：关闭（只在对方开口时回应，不主动找人）。';
     return {
       'companion.gates': gates,
@@ -1156,59 +1215,61 @@ export class CompanionWorld implements World {
           const delta = (event as { delta?: string }).delta;
           if (delta) this.wakeText += delta;
         } else if (event.type === 'response.output_item.added') {
-          const item = (event as { item?: { id?: string; type?: string; name?: string } }).item;
-          if (item?.type === 'function_call') {
-            this.wakeHadTool = true;
-            this.wakeTools.push({ id: String(item.id ?? ''), name: String(item.name ?? ''), args: '' });
-          }
-        } else if (event.type === 'response.function_call_arguments.delta') {
-          const e = event as { item_id?: string; delta?: string };
-          const tool = this.wakeTools.find((item) => item.id === e.item_id)
-            ?? this.wakeTools[this.wakeTools.length - 1];
-          if (tool && e.delta) tool.args += e.delta;
-        } else if (event.type === 'response.function_call_arguments.done') {
-          const e = event as { item_id?: string; arguments?: string };
-          const tool = this.wakeTools.find((item) => item.id === e.item_id)
-            ?? this.wakeTools[this.wakeTools.length - 1];
-          if (tool && typeof e.arguments === 'string') tool.args = e.arguments;
+          const item = (event as { item?: { type?: string; name?: string } }).item;
+          if (item?.type === 'function_call') this.wakeTracking.tools.add(item.name ?? '');
         }
       },
       onAbort: (reason) => {
         if (!this.wakeTracking) return;
-        if (this.wakeTracking.qq.length) { this.finalizeWake(new Date()); this.save(true); return; }
-        this.mind('silent', '主动轮中止，未拿到完整回执', {
-          reason: this.wakeTracking.reason.slice(0, 80),
-          abort: reason.slice(0, 60),
-        });
-        this.clearWake();
+        this.finalizeWake(new Date(), reason || '中止');
+        this.save(true);
       },
     };
   }
 
   /** 事件真正写入主 session 后才开始回执跟踪，避免把普通对话算成主动。 */
   onEventsSettled(
-    events: ReadonlyArray<{ type: string; source: string; contextDelivery?: string; meta?: Record<string, unknown> }>,
+    events: ReadonlyArray<{ type: string; source: string; cursor?: number; contextDelivery?: string; meta?: Record<string, unknown> }>,
     outcome: 'delivered' | 'discarded',
   ): void {
     const wake = events.find((event) => event.type === 'companion.proactive' && event.source === this.id);
     if (!wake) return;
     // 主人消息与唤醒同批时，保守按回复处理，不计入主动打扰。
-    if (outcome === 'discarded' || events.some(event => isHumanEvent(event)
+    if (outcome === 'discarded' || wake.contextDelivery === 'archive-only' || events.some(event => isHumanEvent(event)
       && event.contextDelivery !== 'archive-only')) {
+      if (outcome === 'discarded' && wake.meta?.companionWatchId) {
+        const watch = this.state.biliWatchReviews.find(item => item.id === wake.meta?.companionWatchId);
+        if (watch?.offeredAt) {
+          delete watch.offeredAt;
+          watch.dueAt = new Date(Date.now() + BILI_SHARE_RETRY_MS).toISOString();
+          this.save(true);
+        }
+      }
       this.clearWake();
       return;
     }
-    const now = new Date().toISOString();
+    let cursor = wake.cursor;
+    try {
+      const store = this.host?.store;
+      cursor = store?.latestCursor() ?? cursor;
+      // 宿主按 World 分发结清通知，QQ 和桌宠的同批入站可能只在事件库里。
+      if (store && wake.cursor != null && cursor != null && cursor > wake.cursor
+        && store.range({ fromCursor: wake.cursor + 1, toCursor: cursor, origin: 'external' })
+          .some(e => e.contextDelivery !== 'archive-only' && isHumanEvent(e))) {
+        this.clearWake();
+        return;
+      }
+    } catch { /* 兼容没有同步事件库的宿主 */ }
     this.wakeTracking = {
-      at: now,
-      lastAt: now,
+      cursor,
+      lastAt: new Date().toISOString(),
       reason: String(wake.meta?.companionWake ?? ''),
       threadId: typeof wake.meta?.companionThreadId === 'string' ? wake.meta.companionThreadId : undefined,
+      watchId: typeof wake.meta?.companionWatchId === 'string' ? wake.meta.companionWatchId : undefined,
+      tools: new Set(),
       qq: [],
     };
     this.wakeText = '';
-    this.wakeHadTool = false;
-    this.wakeTools = [];
   }
 
   onHandoffEnded(): void {
@@ -1217,9 +1278,9 @@ export class CompanionWorld implements World {
   }
 
   /** 一轮对话结束：先结算 proactive 回执，再记“刚说过话”。 */
-  onTurnEnded(): void {
+  onTurnEnded(context?: { kind: 'response-incomplete' }): void {
     const now = new Date();
-    const settledWake = this.finalizeWake(now);
+    const settledWake = this.finalizeWake(now, context?.kind);
     if (settledWake) this.save(true);
     const lastUser = this.probeLastUser(now.getTime());
     // musing/consolidate 这类内部 turn 不代表“刚聊完”，不能把主动开口一直往后推。
@@ -1244,6 +1305,7 @@ export class CompanionWorld implements World {
     trigger: 'piggyback' | 'flush',
     blobs?: BlobInput[],
     threadId?: string,
+    watchId?: string,
   ): Promise<{ cursor: number; delivered: boolean } | null> {
     if (!this.host) return null;
     try {
@@ -1253,7 +1315,11 @@ export class CompanionWorld implements World {
         source: this.id,
         origin: 'internal',
         text,
-        ...(type === 'companion.proactive' ? { meta: { companionWake: this.wakeReason, ...(threadId ? { companionThreadId: threadId } : {}) } } : {}),
+        ...(type === 'companion.proactive' ? { meta: {
+          companionWake: this.wakeReason,
+          ...(threadId ? { companionThreadId: threadId } : {}),
+          ...(watchId ? { companionWatchId: watchId } : {}),
+        } } : {}),
         ...(blobs?.length ? { blobs } : {}),
       }, { trigger });
       const delivery = (env as { contextDelivery?: string }).contextDelivery;
@@ -1299,13 +1365,7 @@ export class CompanionWorld implements World {
       // 先处理用户回复/未回应，再生成上下文，follow-up 才能赶上这一轮。
       this.refreshCognitionFeedback(now);
       if (this.wakeTracking && now.getTime() - Date.parse(this.wakeTracking.lastAt) > 10 * 60_000) {
-        if (this.wakeTracking.qq.length) this.finalizeWake(now);
-        else {
-          this.mind('error', '主动回执超时，未拿到完整输出', {
-            reason: this.wakeTracking.reason.slice(0, 80),
-          });
-          this.clearWake();
-        }
+        this.finalizeWake(now, '回执超时');
         this.save(true);
       }
       await this.refreshWeather(now);
@@ -1459,12 +1519,14 @@ export class CompanionWorld implements World {
       this.state.pendingTrigger = null;
       return;
     }
-    const pending = this.state.pendingTrigger;
+    // 会直接丢弃候选的时段，等解除再挑约定，避免到期时刻先耗掉六小时冷却。
+    const paused = this.state.cognitionUnanswered >= 2 || this.state.sleeping || inWindow(p.minutes, cfg.quietStart, cfg.quietEnd);
+    let pending = this.state.pendingTrigger;
     if (pending) {
       const at = Date.parse(pending.at);
       if (!Number.isFinite(at) || now.getTime() - at > 2 * 3_600_000) {
-        this.state.pendingTrigger = null;
-      } else {
+        pending = this.state.pendingTrigger = null;
+      } else if (paused || pending.key === 'body:low-energy' || pending.key.startsWith('thread-due:')) {
         return;
       }
     }
@@ -1479,6 +1541,66 @@ export class CompanionWorld implements World {
       out.push({ key, reason, source, salience, at: now.toISOString(), ...(threadId ? { threadId } : {}) });
     };
 
+    const queue = (chosen: PendingTrigger) => {
+      this.state.pendingTrigger = chosen;
+      this.state.triggerSeen = Object.fromEntries(
+        Object.entries({ ...seen, [chosen.key]: now.toISOString() })
+          .filter(([, ts]) => Date.parse(ts) > now.getTime() - 7 * 86_400_000)
+          .slice(-100),
+      );
+      this.state.proactiveDueAt = null;
+      this.mind('trigger', `触发：${chosen.reason}`, {
+        trigger: chosen.key,
+        source: chosen.source,
+        salience: chosen.salience,
+      });
+      this.save(true);
+    };
+
+    // 明确的约定按期限筛选，只有普通话头才等三天。
+    const today = (iso?: string) => !!iso && Number.isFinite(Date.parse(iso))
+      && localParts(new Date(iso), this.tz()).date === p.date;
+    const deadlines: Array<{ thread: MemoryRecord; due: number; key: string }> = [];
+    for (const thread of paused ? [] : this.memoryStore.openThreads()) {
+      const id = thread.id;
+      const considered = this.state.threadDay?.[id] === p.date;
+      const due = threadDueMs(thread.details?.due, this.tz());
+      if (!Number.isFinite(due)) {
+        if (pending || considered) continue;
+        const touched = Date.parse(thread.details?.lastTouchedAt ?? thread.ts);
+        if (now.getTime() - touched > 3 * 86_400_000) {
+          const priority = this.threadPriority(thread, now);
+          const what = (thread.details?.what ?? thread.text).slice(0, 70);
+          if (!priority.cooling) push(`thread-stale:${id}`, `有件事一直没下文：${what}`, 'memory', 0.7 - priority.penalty, id);
+        }
+        continue;
+      }
+      const arrived = due <= now.getTime();
+      if (due - now.getTime() > PROMISE_WINDOW_MS || (!arrived && pending?.key.startsWith('thread-soon:'))) continue;
+      if (pending?.key.startsWith('thread-soon:') && now.getTime() - due > PROMISE_WINDOW_MS) continue;
+      const key = `thread-${arrived ? 'due' : 'soon'}:${id}`;
+      if (!canUse(key)) continue;
+      // 同一天仅允许从临期进入到期时再考虑一次，已经真正提过就不再打扰。
+      if (considered && (!arrived || !today(seen[`thread-soon:${id}`]) || today(seen[key]))) continue;
+      if (this.state.sentTexts?.some(item => item.threadId === id && today(item.at))) continue;
+      deadlines.push({ thread, due, key });
+    }
+    if (deadlines.length) {
+      // 刚到期、即将到期、逾期已久依次考虑。同一阶段按离现在最近的优先。
+      const ms = now.getTime();
+      const rank = (due: number) => due > ms ? 1 : ms - due > PROMISE_WINDOW_MS ? 2 : 0;
+      const { thread, due, key } = deadlines.sort((a, b) =>
+        rank(a.due) - rank(b.due) || Math.abs(a.due - ms) - Math.abs(b.due - ms))[0];
+      const what = (thread.details?.what ?? thread.text).slice(0, 70);
+      const local = formatLocal(new Date(due).toISOString(), this.tz());
+      const when = thread.details?.due?.includes(':') ? local : local.slice(0, 10);
+      const reason = due <= ms ? `上次说好的事已到期（${when}）：${what}`
+        : `约好的时间是 ${when}，还没到点，可以保持沉默。${what}`;
+      queue({ key, reason, source: 'memory', salience: due <= ms ? 0.9 : 0.8, at: now.toISOString(), threadId: thread.id });
+      return;
+    }
+    if (pending) return;
+
     if (agendaKey && prevAgenda && agendaKey !== prevAgenda && cur) {
       const meal = /早|午|晚|饭/.test(cur.title);
       push(`agenda:${agendaKey}`, `现在该${cur.title}了。`, 'agenda', meal ? 0.65 : 0.45);
@@ -1492,23 +1614,6 @@ export class CompanionWorld implements World {
     if (this.state.mood < 35) {
       push('body:low-mood', '心里有点闷。', 'body', 0.68);
     }
-    const threadDay = this.state.threadDay ?? {};
-    for (const thread of this.memoryStore.openThreads(3)) {
-      if (threadDay[thread.id] === p.date) continue;
-      const due = Date.parse(thread.details?.due ?? '');
-      const what = (thread.details?.what ?? thread.text).slice(0, 70);
-      if (Number.isFinite(due) && due <= now.getTime()) {
-        push(`thread-due:${thread.id}`, `上次说好的事到期了：${what}`, 'memory', 0.9, thread.id);
-      } else if (Number.isFinite(due) && due - now.getTime() <= 24 * 3_600_000) {
-        push(`thread-soon:${thread.id}`, `约好的事快到了：${what}`, 'memory', 0.8, thread.id);
-      } else {
-        const touched = Date.parse(thread.details?.lastTouchedAt ?? thread.ts);
-        if (Number.isFinite(touched) && now.getTime() - touched > 3 * 86_400_000) {
-          const priority = this.threadPriority(thread, now);
-          if (!priority.cooling) push(`thread-stale:${thread.id}`, `有件事一直没下文：${what}`, 'memory', 0.7 - priority.penalty, thread.id);
-        }
-      }
-    }
     if (this.state.energy >= 80 && this.state.mood >= 75) {
       push('body:high', '今天状态很好，想把这点好心情分他一点。', 'body', 0.55);
     }
@@ -1519,7 +1624,7 @@ export class CompanionWorld implements World {
     }
     const todayMonthDay = p.date.slice(5);
     const year = Number(p.date.slice(0, 4));
-    const anniversaries = this.memoryStore.entries()
+    const anniversaries = paused ? [] : this.memoryStore.entries()
       .filter((record) => record.kind === 'episode' && !record.archived
         && record.importance >= 0.6
         && !record.tags.includes('legacy-chat') && !record.tags.includes('recap')
@@ -1555,20 +1660,7 @@ export class CompanionWorld implements World {
 
     if (!out.length) return;
     out.sort((a, b) => b.salience - a.salience);
-    const chosen = out[0];
-    this.state.pendingTrigger = chosen;
-    this.state.triggerSeen = Object.fromEntries(
-      Object.entries({ ...seen, [chosen.key]: now.toISOString() })
-        .filter(([, ts]) => Date.parse(ts) > now.getTime() - 7 * 86_400_000)
-        .slice(-100),
-    );
-    this.state.proactiveDueAt = null;
-    this.mind('trigger', `触发：${chosen.reason}`, {
-      trigger: chosen.key,
-      source: chosen.source,
-      salience: chosen.salience,
-    });
-    this.save(true);
+    queue(out[0]);
   }
 
   /** 背景念头：便宜的评估，不调用模型；shadow 只记，act 允许写日记/休息。 */
@@ -1587,6 +1679,7 @@ export class CompanionWorld implements World {
     const threadDay = this.state.threadDay ?? {};
     const threads = this.memoryStore.openThreads(0)
       .filter((thread) => threadDay[thread.id] !== p.date)
+      .filter(thread => !this.isDistantPromise(thread, now))
       .map(thread => ({ thread, priority: this.threadPriority(thread, now) }))
       .filter(({ priority }) => !priority.cooling)
       .sort((a, b) => a.priority.penalty - b.priority.penalty)
@@ -1684,7 +1777,7 @@ export class CompanionWorld implements World {
     this.save(true);
   }
 
-  /** 处理到期的意图；contact 只 hold，不自动发消息。 */
+  /** 处理到期意图。只有明确开启发送的联系意图才进入主动复核。 */
   private async processIntentions(now: Date): Promise<void> {
     const intentions = this.state.intentions ?? [];
     if (!intentions.length) return;
@@ -1703,7 +1796,8 @@ export class CompanionWorld implements World {
         changed = true;
       }
     }
-    if (this.cfg().cognitionMode !== 'act') {
+    const cfg = this.cfg();
+    if (cfg.cognitionMode !== 'act') {
       if (changed) {
         this.state.intentions = intentions.slice(-20);
         this.save(true);
@@ -1753,6 +1847,15 @@ export class CompanionWorld implements World {
         intention.status = 'done';
         changed = true;
       } else if (intention.action === 'contact') {
+        const unanswered = this.state.cognitionUnanswered;
+        if (cfg.proactiveEnabled && cfg.cognitionContactMode === 'send' && unanswered >= 2) {
+          // 等待回复不消耗投递重试次数，仍受上面的 12 小时有效期限制。
+          if (this.pausedContacts.get(intention) !== unanswered) {
+            this.pausedContacts.set(intention, unanswered);
+            this.mind('review', '联系念头暂缓，等待回复', { code: 'unanswered', intentionId: intention.id, unanswered });
+          }
+          continue;
+        }
         const review = await this.reviewAndSendContact(intention, now, p);
         if (review.ok) {
           intention.status = 'done';
@@ -1777,6 +1880,15 @@ export class CompanionWorld implements World {
     }
   }
 
+  private resetUnanswered(reason: string): void {
+    if (this.unansweredPause || this.state.cognitionUnanswered >= 2) {
+      this.mind('gate', `${reason}，解除连续未回应限制`, { code: 'unanswered-cleared' });
+    }
+    this.unansweredPause = '';
+    this.pausedContacts = new WeakMap();
+    this.state.cognitionUnanswered = 0;
+  }
+
   /** 未回应降速 / 用户回复后的 follow-up 审计（正常主动与实验共用）。 */
   private refreshCognitionFeedback(now: Date): void {
     // follow-up 复核只保留 24h，超期清掉，避免永久注入。
@@ -1792,9 +1904,14 @@ export class CompanionWorld implements World {
     // 已经处理过的老回复不重复 save；只有仍在等待、还有未回应计数或 pending
     // 话头时才需要再看一次用户是否回复。
     // 24 小时没有新联系也没有回复：未回应计数自然衰减，不能永久停摆。
-    if ((this.state.cognitionUnanswered ?? 0) > 0 && now.getTime() - last > 24 * 3_600_000) {
-      this.state.cognitionUnanswered = 0;
+    if ((this.state.cognitionAwaitingReply || this.state.cognitionUnanswered || this.state.pendingFollowupThreadId)
+      && now.getTime() - last >= 24 * 3_600_000) {
+      this.resetUnanswered('距上次联系已满 24 小时');
+      this.state.cognitionAwaitingReply = false;
+      this.state.pendingFollowupThreadId = '';
+      this.state.pendingFollowupAt = '';
       this.save(true);
+      return;
     }
     if (!this.state.cognitionAwaitingReply && !this.state.cognitionUnanswered
       && !this.state.pendingFollowupThreadId) return;
@@ -1804,7 +1921,7 @@ export class CompanionWorld implements World {
     if (lastUser && lastUser > last) {
       const wasAwaiting = this.state.cognitionAwaitingReply;
       this.state.cognitionAwaitingReply = false;
-      this.state.cognitionUnanswered = 0;
+      this.resetUnanswered('收到回复');
       if (wasAwaiting && this.state.pendingFollowupThreadId) {
         this.state.followupReviewThreadId = this.state.pendingFollowupThreadId;
         this.state.followupReviewAt = now.toISOString();
@@ -1819,7 +1936,7 @@ export class CompanionWorld implements World {
       return;
     }
     if (!this.state.cognitionAwaitingReply) return;
-    if (now.getTime() - last > 3 * 3_600_000) {
+    if (now.getTime() - last >= 3 * 3_600_000) {
       this.state.cognitionAwaitingReply = false;
       this.state.cognitionUnanswered = Math.min(3, (this.state.cognitionUnanswered ?? 0) + 1);
       // 超时后旧 pending 已失去归属，不能等下一次回复时张冠李戴。
@@ -1893,68 +2010,104 @@ export class CompanionWorld implements World {
     this.state.lastProactiveAt = now.toISOString();
     this.state.lastProactiveReason = `认知念头：${intention.text.slice(0, 40)}`;
     this.state.proactiveDueAt = null;
-    if (!threadId) {
-      this.state.lastCognitionContactAt = now.toISOString();
-      this.state.lastCognitionContactText = intention.text;
-      this.state.cognitionAwaitingReply = true;
-    }
     this.save(true);
     return { ok: true, reason: '已放行' };
   }
 
-  /** 结算一次 proactive 的模型输出回执：有可见正文才算“说了”。 */
-  private finalizeWake(now: Date): boolean {
-    if (!this.wakeTracking) return false;
-    const direct = this.wakeText.trim();
-    const toolSpeech = this.wakeToolSpeech();
-    const qq = this.wakeTracking.qq;
-    const text = [...new Set([...qq, direct, ...toolSpeech].filter(Boolean))].join(' / ');
-    if (this.wakeTracking.threadId) this.settleThread(this.wakeTracking.threadId, Boolean(text), now);
+  /** 同一轮第一次确认发送时一起更新面板和未回应计时。后续消息不重置等待起点。 */
+  private confirmSpoken(now: Date): void {
+    const wake = this.wakeTracking;
+    if (!wake || wake.sentAt) return;
+    wake.sentAt = now;
+    this.countSpoken(now);
+    this.state.lastCognitionContactAt = now.toISOString();
+    this.state.lastCognitionContactText = wake.qq[0]?.slice(0, 200) ?? '';
+    this.state.cognitionAwaitingReply = true;
+    this.state.pendingFollowupThreadId = '';
+    this.state.pendingFollowupAt = '';
+  }
+
+  private shareCandidates(at: number) {
+    return this.state.biliWatchReviews.filter(item => {
+      const age = at - Date.parse(item.at);
+      return item.dueAt && age >= 0 && age < BILI_WATCH_REVIEW_LIFETIME_MS;
+    });
+  }
+
+  /** 中止、截断和超时只认已经产生的通道回执，忽略不完整正文。 */
+  private finalizeWake(now: Date, abort?: string): boolean {
+    const wake = this.wakeTracking;
+    if (!wake) return false;
+    const direct = abort ? '' : this.wakeText.trim();
+    const receipts = this.wakeToolSpeech();
+    const messages = [...new Set([...wake.qq, direct, ...receipts.map(r => r.text)].filter(Boolean))];
+    const text = messages.join(' / ');
     if (text) {
-      if (!qq.length) this.countSpoken(now);
-      this.noteSent(text, now, this.wakeTracking.reason);
+      this.confirmSpoken(receipts[0]?.at ?? now);
+      const at = wake.sentAt ?? now;
+      const thread = wake.threadId ? this.memoryStore.openThreads(0).find(t => t.id === wake.threadId) : undefined;
+      const { discussed, watch } = contactTopic({
+        messages, subject: thread?.details?.what ?? thread?.text, watches: this.shareCandidates(+at),
+        offered: wake.watchId, hint: wake.hint,
+      });
+      const threadId = discussed ? thread?.id : undefined;
+      if (threadId) this.settleThread(threadId, true, at);
+      if (watch) this.state.biliWatchReviews = this.state.biliWatchReviews.filter(item => item.id !== watch.id);
+      if (this.state.lastCognitionContactAt === at.toISOString()) this.state.lastCognitionContactText = text.slice(0, 200);
+      const linked = {
+        ...(wake.threadId ? { originThreadId: wake.threadId } : {}),
+        ...(wake.watchId ? { originWatchId: wake.watchId } : {}),
+        ...(threadId ? { threadId } : {}),
+        ...(watch ? { watchId: watch.id, bvid: watch.bvid } : {}),
+      };
+      this.noteSent({
+        text: text.slice(0, 200), at: at.toISOString(), wakeReason: wake.reason.slice(0, 200),
+        reason: (threadId ? wake.reason : watch?.title)?.slice(0, 200), ...linked,
+      }, at);
       this.mind('spoken', `真的说了：${text.slice(0, 80)}`, {
         chars: text.length,
-        reason: this.wakeTracking.reason.slice(0, 80),
-        ...(qq.length ? { via: 'qq' } : toolSpeech.length ? { via: 'pet_say' } : {}),
+        reason: wake.reason.slice(0, 80),
+        ...linked,
+        ...(wake.qq.length ? { via: 'qq' } : receipts.length ? { via: receipts[0].via } : {}),
       });
-    } else if (this.wakeHadTool) {
-      this.mind('silent', '唤醒了，但只调用了工具，没有可见正文', {
-        reason: this.wakeTracking.reason.slice(0, 80),
-      });
+    } else if (abort) {
+      this.mind('silent', '主动轮中止，未拿到发送回执', { reason: wake.reason.slice(0, 80), abort: abort.slice(0, 60) });
     } else {
-      this.mind('silent', '唤醒了，但这一轮没有可见输出', {
-        reason: this.wakeTracking.reason.slice(0, 80),
+      if (wake.threadId) this.settleThread(wake.threadId, false, now);
+      this.mind('silent', wake.tools.size ? '只调用了工具，没有确认发言' : '唤醒了，但这一轮没有可见输出', {
+        reason: wake.reason.slice(0, 80),
       });
     }
     this.clearWake();
     return true;
   }
 
-  /** 从 pet_say / pet_ask / console_send / sovits_speak 的参数里取出真正说出的文本。 */
-  private wakeToolSpeech(): string[] {
-    const out: string[] = [];
-    for (const tool of this.wakeTools) {
-      let args: Record<string, unknown>;
-      try {
-        args = JSON.parse(tool.args || '{}') as Record<string, unknown>;
-      } catch {
-        continue;
+  /** 桌宠和控制台会回录成功输出。单有工具参数或语音合成请求无法证明已经送达。 */
+  private wakeToolSpeech(): Array<{ via: string; text: string; at: Date }> {
+    const wake = this.wakeTracking;
+    const store = this.host?.store;
+    if (!store || !wake || wake.cursor == null
+      || !['pet_say', 'pet_ask', 'console_send'].some(name => wake.tools.has(name))) return [];
+    const out: Array<{ via: string; text: string; at: Date }> = [];
+    try {
+      for (const event of store.range({ fromCursor: wake.cursor + 1 })) {
+        if (event.contextDelivery !== 'archive-only') continue;
+        const pet = event.source === 'desktop-pet' && event.type === 'desktop-pet.self';
+        const via = pet && event.meta?.kind === 'say' ? 'pet_say'
+          : pet && event.meta?.kind === 'ask' ? 'pet_ask'
+            : event.source === 'console' && event.type === 'console.self' ? 'console_send' : '';
+        if (!via || !wake.tools.has(via)) continue;
+        const text = via === 'console_send' ? event.meta?.body : event.text;
+        const at = new Date(event.ts);
+        if (typeof text === 'string' && text.trim() && Number.isFinite(+at)) out.push({ via, text: text.trim(), at });
       }
-      const text = tool.name === 'pet_say' ? args.script
-        : tool.name === 'pet_ask' ? args.question
-          : tool.name === 'console_send' || tool.name === 'sovits_speak' ? (args.text ?? args.script)
-            : undefined;
-      if (typeof text === 'string' && text.trim()) out.push(text.trim());
-    }
+    } catch { /* 无法核实就不计为已发送 */ }
     return out;
   }
 
   private clearWake(): void {
     this.wakeTracking = null;
     this.wakeText = '';
-    this.wakeHadTool = false;
-    this.wakeTools = [];
   }
 
   private threadPriority(thread: MemoryRecord, now: Date) {
@@ -1969,18 +2122,23 @@ export class CompanionWorld implements World {
       canRelease: stale && age >= 7 * 86_400_000 };
   }
 
+  private isDistantPromise(thread: MemoryRecord, now: Date): boolean {
+    return threadDueMs(thread.details?.due, this.tz()) > +now + PROMISE_WINDOW_MS;
+  }
+
   /** 只在原本就要唤醒时请角色复核，不额外发起模型调用。 */
-  private async pushContact(text: string, now: Date, threadId?: string) {
+  private async pushContact(text: string, now: Date, threadId?: string, watch?: CompanionState['biliWatchReviews'][number]) {
     if (threadId) {
       const thread = this.memoryStore.openThreads(0).find(item => item.id === threadId);
-      if (!thread) return null;
+      if (!thread || this.isDistantPromise(thread, now)) return null;
       const priority = this.threadPriority(thread, now);
       if (priority.cooling) return null;
       if (priority.canRelease) {
         text += NL + `这条旧话题已至少一周没有进展，之前连续沉默 ${priority.count} 次。如果你觉得已经不必再追问，可用 companion_thread(action="cancel", id="${threadId}") 放下它，原文保留。真实承诺、待办或不确定的事请保留，沉默也可以。不要向主人复述这段提示。`;
       }
     }
-    return this.push('companion.proactive', text, 'flush', undefined, threadId);
+    if (watch) text += NL + `本次观看编号 ${watch.id}，视频 ${watch.bvid}。编号只供内部核对，别念给对方。`;
+    return this.push('companion.proactive', text, 'flush', undefined, threadId, watch?.id);
   }
 
   private settleThread(id: string, spoken: boolean, now: Date): void {
@@ -1988,15 +2146,15 @@ export class CompanionWorld implements World {
     if (!thread) return;
     if (spoken) {
       if (this.state.threadSilence) delete this.state.threadSilence[id];
+      (this.state.surfacedThreads ??= {})[id] = now.toISOString();
+      if (!this.state.cognitionAwaitingReply || this.state.lastCognitionContactAt !== now.toISOString()) return;
       this.state.pendingFollowupThreadId = id;
       this.state.pendingFollowupAt = now.toISOString();
-      this.state.lastCognitionContactAt = now.toISOString();
-      this.state.lastCognitionContactText = this.wakeTracking?.reason ?? '';
-      this.state.cognitionAwaitingReply = true;
       return;
     }
     // 未投递、中止、工具失败或混合回合都不能推断为主动沉默。
-    if (!this.wakeTools.length || !this.wakeTools.every(tool => tool.name === 'end_turn')) return;
+    const tools = this.wakeTracking?.tools;
+    if (tools?.size !== 1 || !tools.has('end_turn')) return;
     const priority = this.threadPriority(thread, now);
     if (!priority.stale) return;
     const count = priority.count + 1;
@@ -2004,7 +2162,7 @@ export class CompanionWorld implements World {
     this.mind('review', `旧话题连续沉默 ${count} 次`, { threadId: id, count });
   }
 
-  /** 同一 thread 每天最多真正联系一次（投递成功后才写）。 */
+  /** 记录已投递给角色考虑的日期。是否实际提到要等回合结束。 */
   private markThreadDay(threadId: string, now: Date): void {
     const day = localParts(now, this.tz()).date;
     this.state.threadDay = Object.fromEntries(
@@ -2014,10 +2172,10 @@ export class CompanionWorld implements World {
   }
 
   /** 记录真正推送过的主动正文；用于 24h 内容级去重。 */
-  private noteSent(text: string, now: Date, reason = ''): void {
+  private noteSent(record: CompanionState['sentTexts'][number], now: Date): void {
     const kept = [
       ...(this.state.sentTexts ?? []),
-      { text: text.slice(0, 200), reason: reason.slice(0, 200), at: now.toISOString() },
+      record,
     ].filter((item) => Date.parse(item.at) > now.getTime() - 48 * 3_600_000).slice(-20);
     this.state.sentTexts = kept;
   }
@@ -2040,7 +2198,7 @@ export class CompanionWorld implements World {
     if (!wake || wake !== this.wakeTracking || !text) return;
     wake.qq.push(text);
     if (wake.qq.length === 1) {
-      this.countSpoken(new Date());
+      this.confirmSpoken(new Date());
       this.save(true);
     }
   }
@@ -2333,8 +2491,10 @@ export class CompanionWorld implements World {
     if (this.proactiveInFlight) return false;
     this.proactiveInFlight = true;
     try {
-      if (await this.maybeIdleScreenProbe(now)) return true;
-      if (!this.state.pendingTrigger && await this.maybeHeartbeat(now)) return true;
+      if (this.state.cognitionUnanswered < 2) {
+        if (await this.maybeIdleScreenProbe(now)) return true;
+        if (!this.state.pendingTrigger && await this.maybeHeartbeat(now)) return true;
+      }
       return await this.maybeProactiveInner(now);
     } finally {
       this.proactiveInFlight = false;
@@ -2441,7 +2601,7 @@ export class CompanionWorld implements World {
     // 已约好分享的视频优先于普通旧话题。保留原候选，分享暂缓后仍可处理它。
     const pending = this.state.pendingTrigger;
     const watchReview = (!pending || pending.key.startsWith('thread-stale:')) && cfg.biliChannelEnabled
-      ? this.state.biliWatchReviews.find((item) => item.dueAt && Date.parse(item.dueAt) <= now.getTime()
+      ? this.state.biliWatchReviews.find((item) => !item.offeredAt && item.dueAt && Date.parse(item.dueAt) <= now.getTime()
         && now.getTime() - Date.parse(item.at) < BILI_WATCH_REVIEW_LIFETIME_MS)
       : undefined;
     const trigger: PendingTrigger | null = watchReview ? {
@@ -2481,6 +2641,10 @@ export class CompanionWorld implements World {
       }
       return false;
     }
+    if (this.lastMindGate) {
+      this.mind('gate', '恢复主动联系评估', { code: 'gate-cleared', previous: this.lastMindGate });
+      this.lastMindGate = '';
+    }
     const lastSent = Date.parse(this.state.lastProactiveAt ?? '');
     if (Number.isFinite(lastSent) && now.getTime() - lastSent < CONTACT_GAP_MS) return false;
     const sinceTalkMs = lastUserAt ? now.getTime() - lastUserAt : null;
@@ -2496,18 +2660,17 @@ export class CompanionWorld implements World {
       this.save(true);
       return true;
     }
-    const text = buildProactiveText({
-      state: this.state,
-      reason,
-      now,
-      tz: this.tz(),
-      quiet: `${cfg.quietStart}-${cfg.quietEnd}`,
-      sinceTalk: sinceTalkMs === null ? '记不清了' : humanSpan(sinceTalkMs),
-    });
     const cur = currentItem(this.state.agenda, p.minutes);
     const busy = /开会|上课|工作|忙|面试|考试/.test(cur?.title ?? '');
+    // 先检查有效期、免打扰和休息。等待条件没变时跳过记忆查询、评分和日志写入。
+    const pause = this.state.cognitionUnanswered >= 2
+      ? JSON.stringify([trigger.key, trigger.at, this.state.cognitionUnanswered, this.state.lastCognitionContactAt,
+        busy, cfg.proactiveDecision, cfg.proactiveClinginess])
+      : '';
+    if (pause && pause === this.unansweredPause) return false;
     const candidate = {
       key: trigger.key,
+      threadId: trigger.threadId,
       text: reason,
       salience: trigger.salience,
       action: 'contact' as const,
@@ -2530,6 +2693,14 @@ export class CompanionWorld implements World {
       reason: decision.reason,
       terms: decision.terms ?? [],
     };
+    if (decision.code === 'unanswered') {
+      this.unansweredPause = pause;
+      this.mind('review', decision.reason, {
+        code: decision.code, trigger: trigger.key, source: trigger.source, score, unanswered: this.state.cognitionUnanswered,
+      });
+      // 保留由头自身的有效期和视频原排期，收到回复或 24 小时到期后才恢复。
+      return false;
+    }
     this.mind('candidate', `${decision.ok ? '保留' : '暂缓'}：${reason}`, {
       score,
       action: 'contact',
@@ -2561,46 +2732,46 @@ export class CompanionWorld implements World {
         code: decision.code,
         ...(decision.benefit !== undefined ? { benefit: decision.benefit } : {}),
         ...(decision.cost !== undefined ? { cost: decision.cost } : {}),
-        ...(decision.code === 'unanswered' ? { unanswered: this.state.cognitionUnanswered } : {}),
       });
       // 已安排的视频分享可以稍后再评估。普通由头只在等回复时保留。
       if (watchReview && decision.code !== 'duplicate') {
         retryWatchShare();
         this.save(true);
-      } else if (decision.code !== 'unanswered') {
+      } else {
         clear();
         this.save(true);
       }
       return false;
     }
-    // 低精力分支已提前到决策之前，避免“刚聊完”的打扰成本阻止她休息。
-
+    const text = buildProactiveText({
+      state: this.state,
+      reason,
+      now,
+      tz: this.tz(),
+      quiet: `${cfg.quietStart}-${cfg.quietEnd}`,
+      sinceTalk: sinceTalkMs === null ? '记不清了' : humanSpan(sinceTalkMs),
+    });
     this.wakeReason = reason;
-    const pushed = await this.pushContact(text, now, trigger.threadId);
+    if (watchReview) watchReview.offeredAt = now.toISOString();
+    const pushed = await this.pushContact(text, now, trigger.threadId, watchReview);
     if (!pushed?.delivered) {
-      if (watchReview) retryWatchShare();
-      else clear();
+      if (watchReview) {
+        delete watchReview.offeredAt;
+        retryWatchShare();
+      } else clear();
       this.save(true);
       return false;
     }
-    this.lastMindGate = '';
     if (trigger.threadId) this.markThreadDay(trigger.threadId, now);
     this.mind('proactive', `唤醒：${reason}`, {
       ...(trigger.threadId ? { threadId: trigger.threadId } : {}),
     });
     this.mind('action', '按触发候选唤醒', { score, action: 'contact', trigger: trigger.key });
-    if (trigger.threadId) {
-      this.state.surfacedThreads = { ...(this.state.surfacedThreads ?? {}), [trigger.threadId]: now.toISOString() };
-    } else {
-      this.state.lastCognitionContactAt = now.toISOString();
-      this.state.lastCognitionContactText = reason;
-      this.state.cognitionAwaitingReply = true;
-    }
     this.state.proactiveCount += 1;
     this.state.proactiveDay = p.date;
     this.state.lastProactiveAt = now.toISOString();
     this.state.lastProactiveReason = reason;
-    clear();
+    if (!watchReview) clear();
     this.save(true);
     return true;
   }
@@ -2619,7 +2790,7 @@ export class CompanionWorld implements World {
   }
 
   private decideProactive(
-    candidate: { key: string; text: string; salience: number; source: string },
+    candidate: { key: string; text: string; salience: number; source: string; threadId?: string },
     now: Date,
     input: { busy: boolean; minutesSinceUser: number | null },
   ): {
@@ -2630,8 +2801,11 @@ export class CompanionWorld implements World {
     const cfg = this.cfg();
     const mode = this.proactiveMode();
     const unanswered = this.state.cognitionUnanswered ?? 0;
-    const repeated = isDuplicateSent(candidate.text, this.state.sentTexts ?? [], now.getTime());
-    const lastProactive = Date.parse(this.state.lastProactiveAt ?? '');
+    // 两个约定可能只有末尾几个字不同，日期和临期提示相同，不跨约定比较模板。
+    const sent = this.state.sentTexts ?? [];
+    const repeated = isDuplicateSent(candidate.text, candidate.threadId
+      ? sent.filter(item => !item.threadId || item.threadId === candidate.threadId) : sent, now.getTime());
+    const lastProactive = Date.parse(this.state.lastCognitionContactAt);
     const hoursSinceProactive = Number.isFinite(lastProactive)
       ? (now.getTime() - lastProactive) / 3_600_000
       : null;
@@ -4237,7 +4411,9 @@ public static class IdleCheck {
     const text = trimText(args.text, 1000);
     if (!messageId || !text) return 'qq_reply 需要 message_id 和 text。';
     try {
+      const wake = this.wakeTracking;
       await this.oneBot.reply(messageId, text);
+      this.confirmQqSpeech(wake, text);
       return `已引用回复 ${messageId}。`;
     } catch (error) {
       return `回复失败：${error instanceof Error ? error.message : String(error)}`;
@@ -5095,6 +5271,20 @@ public static class IdleCheck {
   private async toolProactive(args: Record<string, unknown>): Promise<string> {
     const action = String(args.action ?? 'status');
     const now = new Date();
+    if (action === 'topic') {
+      const wake = this.wakeTracking;
+      if (!wake) return '当前没有主动联系回合。';
+      const topic = args.topic;
+      const quote = String(args.quote ?? '').trim();
+      if ((topic !== 'original' && topic !== 'other' && topic !== 'video') || quote.length < 3 || quote.length > 80) {
+        return '请提供 topic 和本轮已发出的 3 到 80 字连续原话。';
+      }
+      if (topic === 'original' && !wake.threadId && !wake.watchId) return '本轮没有待关联的约定或视频。';
+      const watchId = topic === 'video' ? String(args.watch_id ?? wake.watchId ?? '') : undefined;
+      if (topic === 'video' && !this.shareCandidates(+now).some(item => item.id === watchId)) return '没有这条待分享的观看记录。';
+      wake.hint = { topic, quote, watchId };
+      return '已暂存话题说明，结束时只核对实际发出的原话。无需重复发送。';
+    }
     if (action === 'trigger') {
       const lastUserAt = this.probeLastUser(now.getTime());
       const since = lastUserAt ? now.getTime() - lastUserAt : null;
@@ -5131,12 +5321,14 @@ public static class IdleCheck {
       countToday: this.countToday(),
     });
     const sinceWake = now.getTime() - Date.parse(this.state.lastProactiveAt ?? '');
-    const blocked = gate.blockedBy ?? (sinceWake < CONTACT_GAP_MS ? '距上次主动唤醒不足 30 分钟' : '');
+    const blocked = gate.blockedBy ?? (this.state.cognitionUnanswered >= 2 ? '连续未回应，等待回复或距上次联系满 24 小时'
+      : sinceWake < CONTACT_GAP_MS ? '距上次主动唤醒不足 30 分钟' : '');
     return [
       `主动联系：${this.cfg().proactiveEnabled ? '开' : '关'}`,
       '下一次：等待生活/状态触发',
       `今天实际主动：${this.spokenCount()} 次，已唤醒 ${this.countToday()} 次（唤醒上限 ${this.cfg().proactiveDailyCap || '不限'}）`,
       `上一次由头：${this.state.lastProactiveReason ?? '无'}`,
+      `上一次实际开口：${this.state.sentTexts.at(-1)?.text.slice(0, 100) || '无'}`,
       `最近一次直接聊天：${lastUserAt ? formatLocal(new Date(lastUserAt).toISOString(), this.tz()) : '未找到'}`,
       blocked ? `现在不会开口：${blocked}。` : '现在可以开口。',
     ].join('\n');

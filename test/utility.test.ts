@@ -45,6 +45,36 @@ test('未回应≥2、重复、休息时段直接拦', () => {
   assert.equal(quiet.code, 'quiet');
 });
 
+test('高分被硬拦时说明真实原因，不误报低于阈值', () => {
+  for (const [gate, code, message] of [
+    [{ unanswered: 2 }, 'unanswered', /连续 2 次未收到回复/],
+    [{ repeated: true }, 'duplicate', /最近说过相似的话/],
+    [{ quiet: true }, 'quiet', /免打扰/],
+    [{ sleeping: true }, 'quiet', /睡觉/],
+  ] as const) {
+    const result = computeUtility({ source: 'thread', salience: 1, ...gate });
+    assert.ok(result.score > result.threshold);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, code);
+    assert.doesNotMatch(result.reason, /</);
+    assert.match(result.reason, message);
+  }
+});
+
+test('普通评分按实际精度和阈值比较，忙碌只加成本', () => {
+  const input = { source: 'social', salience: 0.465, closeness: 1, clinginess: 1 };
+  const below = computeUtility(input);
+  assert.equal(below.code, 'low-value');
+  assert.match(below.reason, /0\.119 < 0\.12/);
+  const equal = computeUtility({ ...input, threshold: 0.119 });
+  assert.equal(equal.code, 'send');
+  assert.match(equal.reason, /0\.119 ≥ 0\.119/);
+  const busy = computeUtility({ ...input, busy: true });
+  assert.equal(busy.code, 'busy');
+  assert.match(busy.reason, /-0\.281 < 0\.12/);
+  assert.match(busy.reason, /日程繁忙/);
+});
+
 test('回复率高时打扰更便宜，总被忽略时更贵', () => {
   const neutral = computeUtility({ source: 'social', salience: 0.6 });
   const liked = computeUtility({ source: 'social', salience: 0.6, replyRate: 0.9 });
