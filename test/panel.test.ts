@@ -148,13 +148,14 @@ test('merges 返回合并摘要，供新面板撤销', async () => {
 
 test('QQ/B站面板和工具默认关闭，打开可选开关后才出现', async () => {
   const off = world();
-  assert.deepEqual(off.webUi().panels.map((panel) => panel.id), ['life', 'gomoku', 'settings']);
+  assert.deepEqual(off.webUi().panels.map((panel) => panel.id), ['life', 'call', 'chess', 'settings']);
+  assert.equal(off.webUi().panels.find(panel => panel.id === 'chess')?.title, '棋室');
   assert.deepEqual((off.webUi() as { config?: unknown[] }).config, []);
   assert.equal(off.tools().some((tool) => tool.name.startsWith('qq_')), false);
   const offRecent = await off.tools().find((tool) => tool.name === 'qq_recent')?.handler({});
   assert.equal(offRecent, undefined);
   const on = world({ qqChannelEnabled: true, biliChannelEnabled: true });
-  assert.deepEqual(on.webUi().panels.map((panel) => panel.id), ['life', 'gomoku', 'qq', 'bili', 'settings']);
+  assert.deepEqual(on.webUi().panels.map((panel) => panel.id), ['life', 'call', 'chess', 'qq', 'bili', 'settings']);
   const onNames = on.tools().map((tool) => tool.name);
   assert.ok(onNames.includes('qq_status'));
   assert.ok(onNames.includes('qq_recent'));

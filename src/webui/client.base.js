@@ -6,16 +6,18 @@
  */
 import settings from './settings.js';
 import life from './life.js';
-import gomoku from './gomoku.js';
+import call from './call.js';
+import chess from './chess.js';
 import qq from './qq.js';
 import bili from './bili.js';
 
 export default {
-  panels: {
+  panels: call.withCallBar({
     ...settings.panels,
     ...life.panels,
-    ...gomoku.panels,
+    ...call.panels,
+    ...chess.panels,
     ...qq.panels,
     ...bili.panels,
-  },
+  }),
 };

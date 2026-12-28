@@ -429,7 +429,7 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
         'x-path': { kind: 'file', extensions: ['png', 'jpg', 'jpeg', 'webp'] },
       },
       'worlds.companion.selfieOutfit': {
-        type: 'string', title: '日常穿搭', description: '留空时沿用角色参考图里的衣服。',
+        type: 'string', title: '日常穿搭', description: '留空时优先参考通话面板已确认的桌宠装扮，没有近期装扮则沿用角色参考图。',
       },
       'worlds.companion.selfieDailyLimit': {
         type: 'integer', title: '每天最多尝试生图', minimum: 1, maximum: 5,
@@ -634,7 +634,7 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
       'worlds.companion.memoryCapture': {
         type: 'boolean',
         title: '自动捕获对话',
-        description: '把外部消息写入原始事件层，作为长期记忆的原料；可设置保留天数。',
+        description: '记录外部消息、通话中你的文字和语音转写、棋室聊天，用于整理记忆。可设置原文保留天数。通话与对局的共同经历也跟随此开关。',
         'x-hot': true,
       },
       'worlds.companion.memoryRetentionDays': {

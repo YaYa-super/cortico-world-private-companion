@@ -97,8 +97,20 @@ test('私密生图凭据只绑定保存时的服务地址，永不返回设置�
   assert.equal((await f.panel('selfies')).ready,false);
 });
 
+test('轻度通话与未指定穿搭的自拍沿用已显示的桌宠装扮，离开后清除',async t=>{
+  const f=setup(t,{selfieOutfit:''});
+  const ui=f.w.webUi();
+  await ui.invoke('call','petLook',[{source:'a',figure:'whale',scheme:'deepseek-cape'}]);
+  assert.match(f.w.roomPersona(),/冬装/);
+  await f.take();
+  assert.match(f.requests[0].outfit,/冬装/);
+  await ui.invoke('call','petLook',[{source:'a'}]);
+  assert.doesNotMatch(f.w.roomPersona(),/冬装/);
+});
+
 test('一次空闲只拍一次，默认留存，重启后可翻阅、延后再决定，也能删除',async t=>{
   const f=setup(t);
+  await f.w.webUi().invoke('call','petLook',[{source:'a',figure:'whale',scheme:'deepseek-cape'}]);
   const id=await f.take();
   assert.match(f.events[0].text,/companion_selfie/);
   assert.equal(f.requests[0].activity,'在窗边看书');

@@ -156,6 +156,10 @@ export interface CompanionState {
   lastProactiveAt: string | null;
   /** 上次对话结束（ISO），用于判断“刚聊完”。 */
   lastTalkAt: string | null;
+  /** 真人发言或实际操作与结束时间分开。静默挂断只延后下一次打扰。 */
+  lastRoomInputAt?: number;
+  lastRoomEndAt?: number;
+  roomMoments?: import('./room-life.ts').RoomMoment[];
   /** 最近一次主动的理由，给状态页与排障看。 */
   lastProactiveReason: string | null;
   /** 最近一次主动决策的完整拆解（面板用）。 */

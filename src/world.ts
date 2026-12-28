@@ -41,7 +41,17 @@ import { GroupChat } from './group-chat.ts';
 import { BILI_READONLY_DESIGN } from './channels/bili-read.ts';
 import { BiliLogin } from './channels/bili-login.ts';
 import { transcribeLocal, type SpeechProfile } from './channels/local-asr.ts';
+import { CallAsr, callAsrReady, checkDeepSeekCallKey, DeepSeekCallError, deepSeekCallReady,
+  transcribeDeepSeekCall, type CallCredentialFailure } from './channels/call-asr.ts';
+import { CallRoom } from './call.ts';
+import { gameInteraction } from './game-interaction.ts';
+import { callSummary, invitationReason, momentsText, privateRoomTool, recentMoments, type RoomKind } from './room-life.ts';
+import { openDeepSeekLightCall, openLightCall } from './call-light.ts';
+import { builtinPetModel, PetLook } from './call-pet.ts';
 import { GomokuRoom } from './gomoku.ts';
+import { ChessTables } from './chess.ts';
+import { chooseHardMove, type GameKind, type MoveInput } from './chess-thinking.ts';
+import { ChessTurns } from './chess-turns.ts';
 import { VisionRuntime, type VisionProfile } from './channels/vision-runtime.ts';
 import { collectLine, readBurnedSubtitles, type Subtitle } from './channels/bili-ocr.ts';
 import { BiliReadClient, SubtitleMismatch, type BiliInfo } from './channels/bili.ts';
@@ -65,6 +75,7 @@ import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts, startOfLocal
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 const TICK_MS = 60_000;
+const LOCAL_MEMORY_SCOPES = [MAIN_KEY, 'desktop-pet.text', 'desktop-pet.chat', 'desktop-pet.voice'];
 const BILI_SELF_WATCH_IDLE_MS = 30 * 60_000;
 const IDLE_DECISION_TTL = 10 * 60_000;
 const IDLE_MIN_GAP = 45 * 60_000;
@@ -167,8 +178,77 @@ export class CompanionWorld implements World {
   private readonly biliOwnerUid: string;
   private togetherBvid = '';
   private togetherActive = false;
+  private readonly callRoom: CallRoom;
+  private readonly petLook = new PetLook();
   private readonly gomoku: GomokuRoom;
-  private roomTurn = '';
+  private readonly chess: ChessTables;
+  private readonly chessTurns = new ChessTurns({
+    available: () => this.roomsOnline() && !this.callRoom.active() && !this.togetherActive,
+    board: kind => kind==='gomoku' ? this.gomoku.snapshot() : this.chess.snapshot(kind),
+    prompt: kind => kind==='gomoku' ? this.gomoku.movePrompt() : this.chess.movePrompt(kind),
+    queue: (kind,key,render) => this.roomEvent(kind==='gomoku'?'companion.gomoku':'companion.chess',render,
+      { companionMove:key }),
+    choose: (input,signal) => this.thinkMove(input,signal),
+    play: (kind,move) => {
+      if (kind==='gomoku') this.assistantBoard('gomoku',move);
+      else this.assistantBoard('chess',{...move,kind});
+    },
+    log: (kind,ply,reason) => this.host?.log?.info?.('[companion] 棋室走棋', { kind, ply, reason }),
+  });
+  private readonly callAsr = new CallAsr();
+  private callOfficialCheck?: { at:number; ready:boolean };
+  private callCredential?: { key:string; reason?:CallCredentialFailure };
+  private callKeyRequest=0;
+
+  private callApiKey() {
+    return this.ctx.secret?.('COMPANION_CALL_DEEPSEEK_API_KEY')?.trim()
+      || this.ctx.secret?.('COMPANION_DEEPSEEK_API_KEY')?.trim() || '';
+  }
+
+  private officialCallAsr() {
+    const key = this.callApiKey();
+    if (key && (!this.callOfficialCheck || Date.now() - this.callOfficialCheck.at > 60_000)) {
+      this.callOfficialCheck = { at:Date.now(), ready:deepSeekCallReady(key) };
+    }
+    if (this.callCredential?.key!==key) this.callCredential=undefined;
+    const reason=this.callCredential?.reason;
+    return { configured:!!key, dedicated:!!this.ctx.secret?.('COMPANION_CALL_DEEPSEEK_API_KEY')?.trim(),
+      ready:!!key && !!this.callOfficialCheck?.ready && !reason,
+      ...(reason ? {reason} : this.callCredential ? {verified:true} : {}) };
+  }
+
+  private async verifyCallKey(input?:{key?:unknown;check?:unknown}) {
+    const checking=input?.check===true;
+    const before=this.callApiKey();
+    const key=checking ? before : typeof input?.key==='string' ? input.key.trim() : '';
+    if (!/^[A-Za-z0-9._-]{10,512}$/.test(key)) throw new Error('请检查 DeepSeek API Key 格式');
+    if (!checking && !this.ctx.storeSecret) throw new Error('当前宿主不能保存密钥');
+    const request=++this.callKeyRequest;
+    const error=await checkDeepSeekCallKey(key);
+    if (request!==this.callKeyRequest || before!==this.callApiKey()) return {error:'changed'};
+    if (error) {
+      if (error!=='network' && key===before) this.callCredential={key,reason:error};
+      return {error};
+    }
+    if (!checking) this.ctx.storeSecret!('COMPANION_CALL_DEEPSEEK_API_KEY',key);
+    this.callCredential={key};
+    return this.officialCallAsr();
+  }
+
+  private async transcribeOfficial(bytes:Buffer,signal:AbortSignal) {
+    const key=this.callApiKey();
+    try {
+      const text=await transcribeDeepSeekCall(bytes,key,signal);
+      if (key===this.callApiKey()) this.callCredential={key};
+      return text;
+    } catch (error) {
+      if (error instanceof DeepSeekCallError && error.reason && key===this.callApiKey()) {
+        this.callCredential={key,reason:error.reason};
+      }
+      throw error;
+    }
+  }
+  private readonly roomTurn = new Set<string>();
   private lastTogetherFrame = '';
   private lastTogetherMontage = '';
   private lastTogetherMontageAt = '';
@@ -225,6 +305,50 @@ export class CompanionWorld implements World {
     const base = typeof ctx.dataDir === 'string' && ctx.dataDir ? ctx.dataDir : '.';
     this.dataDir = join(base, 'private-companion');
     this.gomoku = new GomokuRoom(this.dataDir);
+    this.chess = new ChessTables(this.dataDir);
+    const asr = () => readJson<SpeechProfile | null>(join(this.dataDir, 'local-asr.json'), null);
+    let audioCheck = { at: 0, ready: false };
+    this.callRoom = new CallRoom({
+      name: () => this.cfg().displayName || '大肥鱼',
+      dialBlock: () => this.dialBlock(),
+      vision: () => {
+        try { return this.host?.modelFacts?.accepts?.('image/jpeg') === true; }
+        catch { return false; }
+      },
+      asr: () => {
+        if (Date.now() - audioCheck.at > 60_000) audioCheck = { at: Date.now(), ready: callAsrReady(asr()) };
+        return audioCheck.ready;
+      },
+      officialAsr: () => this.officialCallAsr(),
+      transcribe: (bytes, signal, mode) => {
+        if (mode==='deepseek') {
+          this.callAsr.close();
+          return this.transcribeOfficial(bytes,signal);
+        }
+        return this.callAsr.transcribe(bytes,asr(),signal);
+      },
+      voice: (text, signal) => this.previewVoice(text, signal, false),
+      prepareLight: async source => {
+        const host = this.host;
+        if (!host || !this.roomsOnline()) throw new Error('角色尚未连接');
+        if (source==='deepseek') {
+          const info=this.officialCallAsr();
+          if (!info.configured || info.reason) throw new Error('请先验证通话密钥');
+          if (!info.verified) {
+            const result=await this.verifyCallKey({check:true});
+            if ('error' in result || !result.verified) throw new Error('请先验证通话密钥');
+          }
+          return openDeepSeekLightCall(()=>this.callApiKey(),host,()=>this.roomPersona(false));
+        }
+        return openLightCall(this.ctx.botDir, host, () => this.roomPersona());
+      },
+      lightFailed: (source,reason) => this.host?.log?.warn?.('[companion] 通话轻度回复未完成',{source,reason}),
+      enqueue: render => this.roomEvent('companion.call', render),
+      human: text => this.roomInput('call', text),
+      disconnected: () => this.roomEnded(),
+      ended: info => this.roomMoment('call',info.id,callSummary(info,Date.now())),
+      close: () => this.callAsr.close(),
+    });
     this.shelf = new WorkShelf(this.dataDir);
     this.selfies = new SelfieAlbum(this.dataDir, ctx);
     this.oneBot = new OneBotChannel({
@@ -272,6 +396,7 @@ export class CompanionWorld implements World {
         this.state = {
           ...createInitialState(new Date(), this.tz(), this.cfg()),
           ...raw,
+          roomMoments: recentMoments(raw.roomMoments, Date.now()),
           agenda: Array.isArray(raw.agenda) ? (raw.agenda as AgendaItem[]) : [],
           biliWatchReviews: Array.isArray(raw.biliWatchReviews) ? raw.biliWatchReviews : [],
           workShares: Array.isArray(raw.workShares) ? raw.workShares.filter(item =>
@@ -399,17 +524,34 @@ export class CompanionWorld implements World {
   private inGroupTurn(): boolean { return !!this.groups.target; }
 
   private dispatch(name: string, args: Record<string, unknown>): Promise<string | ToolOutcome> {
-    if (this.roomTurn && name !== this.roomTurn) {
-      return Promise.resolve('请只在当前互动房间内回应，其他工具未执行。');
+    if (this.roomTurn.size && !this.roomTurn.has(name) && !privateRoomTool(name,args)) {
+      return Promise.resolve('当前互动房间仅可回复本房间、查状态、调整心情、查记忆、记事或写日记。其他操作未执行，请留到结束后，不要重试。');
     }
     if (this.inGroupTurn()
       && !['qq_recent', 'onebot_events', 'qq_send', 'qq_reply'].includes(name)) {
       return Promise.resolve('群聊只可查看或回复当前群。');
     }
+    if (this.roomTurn.size && ['companion_recall','companion_remember','companion_memory_timeline'].includes(name)) {
+      const scope = trimText(args.scope, 40);
+      if (scope && !LOCAL_MEMORY_SCOPES.includes(scope)) {
+        return Promise.resolve('房间内仅能读写本机私聊记忆，请省略 scope，不要跨会话检索。');
+      }
+    }
     switch (name) {
+      case 'companion_call':
+        if (args.action === 'invite') this.checkRoom('call');
+        return Promise.resolve(this.callRoom.assistant(args));
       case 'companion_gomoku':
-        if (args.action !== 'get') this.checkGame();
-        return Promise.resolve(this.gomoku.assistant(args));
+      case 'companion_chess': {
+        const panel = name === 'companion_chess' ? 'chess' : 'gomoku';
+        if (args.action !== 'get') this.checkRoom(panel);
+        if (args.action === 'invite' && this.gameEngaged()) return Promise.resolve('正在下棋或已有邀请，不重复邀请。');
+        if ((args.action==='move' || args.action==='chat') && this.chessTurns.blocks(args.gameId,this.roomTurn.size>0))
+          return Promise.resolve('本手已交给新的走棋请求，请停止操作。');
+        const result=this.assistantBoard(panel,args);
+        if (args.action==='move' || args.action==='chat') this.chessTurns.afterTool(args.gameId);
+        return Promise.resolve(result);
+      }
       case 'companion_screen':
         return this.toolCompanionScreen();
       case 'companion_web':
@@ -527,23 +669,165 @@ export class CompanionWorld implements World {
     }
   }
 
+  private roomCapture() {
+    const cfg = this.cfg();
+    return cfg.memoryEnabled && cfg.memoryCapture && !this.memoryStore.error;
+  }
+
+  // 从通话和棋室的提交点取真人输入。不要反向解析主会话里的房间提示或棋谱。
+  private roomInput(kind: RoomKind, text?: string) {
+    const now = new Date(), cfg = this.cfg();
+    const first = !this.state.lastRoomInputAt || +now - this.state.lastRoomInputAt > SAVE_EVERY_MS;
+    this.state.lastRoomInputAt = +now;
+    this.state.lastTalkAt = now.toISOString();
+    this.state.proactiveDueAt = null;
+    if (this.state.pendingTrigger?.key.startsWith('room:')) this.state.pendingTrigger = null;
+    if (this.state.restUntil || this.state.sleeping || isSleeping(localParts(now,this.tz()),cfg))
+      advance(this.state,now,this.tz(),cfg,+now);
+    noteSleepInteraction(this.state,+now,now,this.tz(),cfg);
+    // 同一盘棋可能快速连走。仅文本和首次操作强制落盘，其余走状态节流。
+    this.save(!!text || first);
+    if (!text?.trim() || !this.roomCapture()) return;
+    try {
+      this.memoryStore.appendEvent({scope:MAIN_KEY, source:'companion.'+kind, text, ts:now.toISOString()});
+    } catch { this.host?.log?.warn?.('[companion] 房间原话暂时未能写入记忆'); }
+  }
+
+  private roomEnded() {
+    this.state.lastRoomEndAt = Date.now();
+    this.state.proactiveDueAt = null;
+    if (this.state.pendingTrigger?.key.startsWith('room:')) this.state.pendingTrigger = null;
+    this.save(true);
+  }
+
+  /** 退出房间重算空闲时长，但不凭空添加发言或触发一轮新的桌面观察。 */
+  private idleSince(last: number, now: Date): number {
+    const end = this.state.lastRoomEndAt;
+    return end && end <= +now ? Math.max(last, end) : last;
+  }
+
+  private roomMoment(kind: RoomKind, id: string, summary: string) {
+    if (!this.roomCapture()) return;
+    const now = new Date();
+    const rows = recentMoments(this.state.roomMoments,+now);
+    if (rows.some(row => row.id===id && row.kind===kind)) return;
+    this.state.roomMoments = [...rows,{id, kind, at:+now, summary}].slice(-6);
+    this.save(true);
+    try {
+      this.anniversaryBook.recordRoom(kind,id,now,this.tz());
+      this.mind('action', '共同经历 · '+summary, { kind });
+    } catch { this.host?.log?.warn?.('[companion] 共同经历整理失败，原有记录已保留'); }
+  }
+
+  private roomHistory(limit=2) {
+    if (!this.roomCapture() || this.inGroupTurn()) return '';
+    return momentsText(recentMoments(this.state.roomMoments,Date.now()).slice(-limit),this.tz());
+  }
+
+  private localRoomAudience() {
+    if (this.inGroupTurn() || !this.roomCapture()) return false;
+    const scope=this.activeScope();
+    return LOCAL_MEMORY_SCOPES.includes(scope);
+  }
+
+  private roomInvitation(now: Date): {key:string; reason:string} | undefined {
+    if (this.togetherActive || !this.cfg().proactiveEnabled) return;
+    const state=this.state, seen=state.triggerSeen ?? {};
+    const hasBoard=this.gomoku.active() || this.chess.active();
+    if (!hasBoard && !state.roomMoments?.length) return;
+    // 不把私人互动邀约带到其他联系人，也不拿旧局反复催人。
+    if (Object.keys(seen).some(k=>k.startsWith('room:') && +now-Date.parse(seen[k])<86_400_000)) return;
+    const delay=Math.max(60,Number(this.cfg().idleGateMin)||0)*60_000;
+    if (+now-Math.max(state.lastRoomInputAt||0,state.lastRoomEndAt||0)<delay) return;
+    if (!this.localRoomAudience()) return;
+    if (hasBoard) {
+      const board=[this.gomoku.snapshot(),this.chess.snapshot('chess'),this.chess.snapshot('xiangqi')]
+        .filter(b=>b.status==='playing' && b.turn==='player' && b.moves.some(m=>m.by==='player'))
+        .sort((a,b)=>b.updatedAt-a.updatedAt)[0];
+      if (!board || +now-board.updatedAt < delay || +now-board.updatedAt > 24*3_600_000) return;
+      const name='kind' in board ? (board.kind==='chess'?'国际象棋':'中国象棋') : '五子棋';
+      return {key:'room:resume:'+board.id,reason:'和主人有一盘'+name+'还没下完。想继续时可以私下问一句，保留原局，不催、不另开新局。'};
+    }
+    const last=recentMoments(state.roomMoments,+now).at(-1);
+    if (last && +now-last.at>=delay) return {key:'room:'+last.kind+':'+last.id,reason:invitationReason(last)};
+  }
+
+  private afterBoard(kind: GameKind, result: ReturnType<typeof gameInteraction>) {
+    if (result.active) this.roomInput(kind,result.text);
+    if (result.ended || result.exited) this.roomEnded();
+    if (result.ended) this.roomMoment(kind,result.ended.id,result.ended.summary);
+  }
+
+  private assistantBoard(panel:'gomoku'|'chess',args:Record<string,unknown>) {
+    const table = this[panel];
+    if (args.action!=='move') return table.assistant(args);
+    let before;
+    try { before = table.invoke(panel,[{action:'get',kind:args.kind,gameId:args.gameId}]); }
+    catch { return table.assistant(args); } // 过期编号沿用棋室原有回执
+    const reply = table.assistant(args);
+    if (before) {
+      const kind='kind' in before ? before.kind : 'gomoku';
+      const after=kind==='gomoku' ? this.gomoku.snapshot() : this.chess.snapshot(kind);
+      this.afterBoard(kind,gameInteraction(kind,before,after));
+    }
+    return reply;
+  }
+
   // A saved game can outlive the panel. Polling never extends this grace period.
   private gameEngaged(): boolean {
-    return this.gomoku.active() && Date.now() - this.gomoku.lastActivityAt() < 10 * 60_000;
+    return [this.gomoku, this.chess].some(game => game.active() && Date.now() - game.lastActivityAt() < 10 * 60_000);
+  }
+
+  private roomEngaged(): boolean {
+    return this.callRoom.active() || this.gameEngaged();
   }
 
   private roomsOnline(): boolean {
     return !this.stopped && !!(this.host?.pushDeferred || this.host?.pushEvent);
   }
 
-  private checkGame() {
-    if (this.togetherActive) throw new Error('请先退出一起看');
+  // 玩家拨号只需避开正在执行的任务。近期对局的十分钟保护仍用于主动邀请和日常活动。
+  private dialBlock():string {
+    if (!this.roomsOnline()) return '角色尚未连接，请稍后再拨。';
+    if (this.togetherActive) return '正在一起看视频，请先退出一起看。';
+    if (this.chessTurns.thinking()) return '正在走棋，落子后就可以拨号，不用退出棋局。';
+    if (this.roomTurn.has('companion_chess') || this.roomTurn.has('companion_gomoku'))
+      return '正在处理棋室消息，回复结束后就可以拨号。';
+    return '';
   }
 
-  private roomEvent(type: 'companion.gomoku', render: () => {text: string} | null) {
+  private checkRoom(room: 'call' | 'gomoku' | 'chess') {
+    if (room === 'call') {
+      const blocked=this.dialBlock();
+      if (blocked) throw new Error(blocked);
+      if (this.gameEngaged()) throw new Error('近期有棋局，暂不主动邀请通话。');
+      return;
+    }
+    if (this.togetherActive) throw new Error('请先退出一起看');
+    if (this.callRoom.active()) throw new Error('请先结束通话或处理来电');
+  }
+
+  private roomPersona(includeHistory=true) {
+    const cfg = this.cfg();
+    const constitution = join(this.ctx.botDir, 'workspace', 'CONSTITUTION.md');
+    const persona = existsSync(constitution) ? readFileSync(constitution, 'utf8').slice(0, 6000) : '';
+    const look=this.petLook.current(), shared=includeHistory ? this.roomHistory() : '';
+    return persona + '\n你的名字是' + (cfg.displayName || '大肥鱼') + '。' + trimText(cfg.styleNote, 600)
+      + '\n此刻心情' + moodLabel(this.state.mood) + '，精力' + Math.round(this.state.energy) + '/100。'
+      + (look ? '\n通话中自己的装扮：'+look+'。' : '')
+      + (shared ? '\n先前已结束的私人互动（不要当成当前局面）：'+shared : '');
+  }
+
+  private async thinkMove(input:MoveInput,signal:AbortSignal) {
+    if (!this.host || !this.roomsOnline()) throw new Error('角色尚未连接');
+    return chooseHardMove(this.ctx.botDir,this.host,this.roomPersona(),input,signal);
+  }
+
+  private roomEvent(type: 'companion.call' | 'companion.gomoku' | 'companion.chess',
+    render: () => {text: string; blobs?: BlobInput[]} | null, meta?:Record<string,unknown>) {
     const host = this.host;
     if (!host || !this.roomsOnline()) throw new Error('角色尚未连接');
-    const event = { type, origin: 'external' as const, senderKey: type };
+    const event = { type, origin: 'external' as const, senderKey: type, ...(meta && {meta}) };
     const current = () => this.stopped || this.host !== host ? null : render();
     if (host.pushDeferred) {
       host.pushDeferred({ ...event, render: current }, { trigger: 'flush' });
@@ -551,24 +835,49 @@ export class CompanionWorld implements World {
     }
     const body = current();
     if (body) void host.pushEvent({ ...event, ...body, source: this.id, ts: new Date().toISOString() },
-      { trigger: 'flush' }).catch(() => host.log?.warn('未能投递互动房间消息', type));
+      { trigger: 'flush' }).catch(() => {
+        this.chessTurns.settle(meta?.companionMove,false);
+        host.log?.warn('未能投递互动房间消息', type);
+      });
   }
 
-  private async gamePanel(method: string, args: unknown[]) {
+  private boardView(state:ReturnType<ChessTables['snapshot']> | ReturnType<GomokuRoom['snapshot']>) {
+    const kind:GameKind='kind' in state ? state.kind : 'gomoku';
+    return { ...state, kind, name:this.cfg().displayName || '大肥鱼', modelEnabled:this.roomsOnline(),
+      ...this.chessTurns.view(kind,state) };
+  }
+
+  private async gamePanel(panel: 'gomoku' | 'chess', method: string, args: unknown[]) {
     const input = (args[0] ?? {}) as Record<string, unknown>;
-    if (input.action !== 'get' && input.action !== 'exit') this.checkGame();
-    const state = this.gomoku.invoke(method, args);
+    if (input.action !== 'get' && input.action !== 'exit') this.checkRoom(panel);
+    const game = this[panel];
+    if (input.action==='ask') {
+      const current = game.invoke(method,[{...input,action:'get',rev:undefined}]);
+      if (current && current.id===input.gameId && current.rev===input.rev &&
+          this.chessTurns.waiting('kind' in current ? current.kind : 'gomoku',current)) return this.boardView(current);
+    }
+    const before = input.action === 'get' ? null : game.invoke(method,[{...input,action:'get',rev:undefined}]);
+    const state = game.invoke(method, args);
     if (!state) return null;
-    const modelEnabled = this.roomsOnline();
     if (input.action !== 'get') {
-      const prompt = this.gomoku.takePrompt();
-      if (prompt && modelEnabled) {
-        const rev = state.rev;
-        this.roomEvent('companion.gomoku', () => this.gomoku.snapshot().rev === rev
-          ? { text: prompt } : null);
+      const kind:GameKind='kind' in state ? state.kind : 'gomoku';
+      if (before) this.afterBoard(kind,gameInteraction(kind,before,state,input));
+      const prompt = game.takePrompt();
+      this.chessTurns.cancel(kind);
+      if (prompt && this.roomsOnline()) {
+        if (state.status==='playing' && state.turn==='assistant') this.chessTurns.start(kind,state,prompt);
+        else {
+          // 轮到玩家时的聊天和终局感想仍留在主会话，无需启动困难推理或恢复。
+          const callRev=this.callRoom.revision;
+          this.roomEvent(panel === 'chess' ? 'companion.chess' : 'companion.gomoku', () => {
+            if (this.callRoom.active() || this.callRoom.revision!==callRev) return null;
+            const current = kind==='gomoku' ? this.gomoku.snapshot() : this.chess.snapshot(kind);
+            return current.id===state.id && current.rev===state.rev ? {text:prompt} : null;
+          });
+        }
       }
     }
-    return { ...state, name: this.cfg().displayName || '大肥鱼', modelEnabled };
+    return this.boardView(state);
   }
 
   webUi(): WorldWebUiDecl {
@@ -645,7 +954,8 @@ export class CompanionWorld implements World {
           title: '生活与记忆',
           description: '查看此刻、书架、日记和记忆，管理互动纪念日。',
         },
-        { id: 'gomoku', title: '五子棋', description: '选先手、轮流落子，边下边聊。离开后可以回来续局。' },
+        { id: 'call', title: '视频通话', description: '自动沿用桌宠的形象和装扮，可自选背景，麦克风和摄像头可单独开启。' },
+        { id: 'chess', title: '棋室', description: '国际象棋、中国象棋、五子棋。边下边聊，每种棋都能单独续局。' },
         ...(cfg.qqChannelEnabled ? [{
           id: 'qq',
           title: 'QQ',
@@ -659,7 +969,33 @@ export class CompanionWorld implements World {
         { id: 'settings', title: '配置', description: '按生活场景浏览和搜索配置。' },
       ],
       invoke: (panel, method, args) => {
-        if (panel === 'gomoku') return this.gamePanel(method, args ?? []);
+        if (panel === 'call' && method === 'speechKey') {
+          return this.verifyCallKey(args?.[0] as {key?:unknown;check?:unknown});
+        }
+        if (panel === 'call' && method === 'petModel') return builtinPetModel(args?.[0]);
+        if (panel === 'call' && method === 'petLook') {
+          this.petLook.update(args?.[0]);
+          return true;
+        }
+        if (panel === 'call' && method === 'call') {
+          const input = (args?.[0] ?? {}) as Record<string, unknown>;
+          return this.callRoom.invoke(input);
+        }
+        if (panel === 'chess' && method === 'tables') {
+          const revs = (args?.[0] ?? {}) as Record<string, unknown>;
+          const statusRev=this.chessTurns.statusRev;
+          const refresh=typeof revs.statusRev==='number' && revs.statusRev!==statusRev;
+          // 一次心跳只回传变化的棋盘。只读轮询不唤醒角色，也不改变对局的活跃时间。
+          const read = (kind: 'chess' | 'xiangqi' | 'gomoku') => {
+            const method = kind === 'gomoku' ? 'gomoku' : 'chess';
+            const board = this[method].invoke(method, [{ kind, action: 'get', rev: refresh ? undefined : revs[kind] }]);
+            return board && this.boardView(board);
+          };
+          return { chess: read('chess'), xiangqi: read('xiangqi'), gomoku: read('gomoku'),
+            ...(typeof revs.statusRev==='number' && {statusRev}) };
+        }
+        if (panel === 'chess' && (method === 'chess' || method === 'gomoku'))
+          return this.gamePanel(method, method, args ?? []);
         if (panel === 'settings' && method === 'selfieKey') return this.selfieKey(args?.[0]);
         if (panel === 'settings' && method === 'fields') {
           const cfg = this.cfg();
@@ -1258,10 +1594,11 @@ export class CompanionWorld implements World {
   }
 
   async start(host: WorldHost): Promise<void> {
+    this.chessTurns.close();
     this.host = host;
     this.expressions.reset(host.store);
     this.groups.reset(host.store);
-    this.roomTurn = '';
+    this.roomTurn.clear();
     this.lastUserCursor = null;
     this.lastUserAt = null;
     if (this.visionAbort.signal.aborted) {
@@ -1302,6 +1639,8 @@ export class CompanionWorld implements World {
   }
 
   async stop(): Promise<void> {
+    this.chessTurns.close();
+    this.callRoom.close();
     this.stopTogetherObserver();
     this.biliLogin.cancel();
     this.stopped = true;
@@ -1326,8 +1665,8 @@ export class CompanionWorld implements World {
   }
 
   onRunPhase(phase: RunPhase): void {
-    if (this.ctx.cfg.qqChannelEnabled || this.inGroupTurn() || this.roomTurn) this.groups.phase(phase, this.host?.store);
-    if (phase.state === 'idle' || phase.state === 'handoff') this.roomTurn = '';
+    if (this.ctx.cfg.qqChannelEnabled || this.inGroupTurn() || this.roomTurn.size) this.groups.phase(phase, this.host?.store);
+    if (phase.state === 'idle' || phase.state === 'handoff') this.roomTurn.clear();
     this.expressions.phase(phase, this.host?.store, this.ctx.cfg);
   }
 
@@ -1360,10 +1699,13 @@ export class CompanionWorld implements World {
   ): void {
     for (const event of events) {
       // 延迟渲染的房间事件可能晚于 delivering 阶段的游标检查。
+      if (event.source===this.id && (event.type==='companion.chess' || event.type==='companion.gomoku')) {
+        this.chessTurns.settle(event.meta?.companionMove,outcome==='delivered' && event.contextDelivery!=='archive-only');
+      }
       if (outcome === 'delivered' && event.source === this.id && event.contextDelivery !== 'archive-only'
-        && event.type === 'companion.gomoku') {
+        && (event.type === 'companion.call' || event.type === 'companion.gomoku' || event.type === 'companion.chess')) {
         this.groups.privateRoomDelivered();
-        this.roomTurn = 'companion_gomoku';
+        this.roomTurn.add(event.type.replace('.', '_'));
       }
       if (event.source !== this.id || event.meta?.companionGroupId == null) continue;
       this.groups.settled(event.meta.companionGroupId, outcome === 'delivered' && event.contextDelivery !== 'archive-only',
@@ -1415,9 +1757,10 @@ export class CompanionWorld implements World {
   }
 
   /** 一轮对话结束：先结算 proactive 回执，再记“刚说过话”。 */
-  onTurnEnded(context?: { kind: 'response-incomplete' }): void {
+  onTurnEnded(context?: { kind: 'response-incomplete'; incompleteReason?:string|null }): void {
     this.groups.end();
-    this.roomTurn = '';
+    this.roomTurn.clear();
+    this.chessTurns.finish(context);
     const now = new Date();
     const settledWake = this.finalizeWake(now, context?.kind);
     if (settledWake) this.save(true);
@@ -1486,6 +1829,9 @@ export class CompanionWorld implements World {
   /** 只推进状态，不推送任何事件（前缀组装会调用它）。 */
   private refreshState(): void {
     const now = new Date();
+    if (this.state.roomMoments?.length) {
+      this.state.roomMoments = this.roomCapture() ? recentMoments(this.state.roomMoments,+now) : [];
+    }
     const lastUser = this.state.restUntil || this.state.sleepDebtMinutes >= 10 ? this.probeLastUser(+now) : null;
     advance(this.state, now, this.tz(), this.cfg(), lastUser);
     // 精力/心情是连续量，changed 只看 tick 级差值会永远为 false；按 20s 节流照常落盘。
@@ -1694,7 +2040,7 @@ export class CompanionWorld implements World {
       return;
     }
     // 短暂打盹期间保留已有候选和预约，不消耗新的由头。
-    if (this.gameEngaged() || Date.parse(this.state.restUntil) > now.getTime()) return;
+    if (this.roomEngaged() || Date.parse(this.state.restUntil) > now.getTime()) return;
     // 会直接丢弃候选的时段，等解除再挑约定，避免到期时刻先耗掉六小时冷却。
     const paused = this.state.cognitionUnanswered >= 2 || this.state.sleeping || inWindow(p.minutes, cfg.quietStart, cfg.quietEnd);
     let pending = this.state.pendingTrigger;
@@ -1804,7 +2150,7 @@ export class CompanionWorld implements World {
       if (day) push(day.key, day.reason, 'memory', 0.85);
     }
     const lastUser = this.probeLastUser(now.getTime());
-    if (lastUser !== null && now.getTime() - lastUser > 6 * 3_600_000
+    if (lastUser !== null && now.getTime() - this.idleSince(lastUser, now) > 6 * 3_600_000
       && p.hour >= 9 && p.hour < 22) {
       push('social:long-silence', '他好像很久没出声了，有点想他。', 'social', 0.55);
     }
@@ -1830,6 +2176,8 @@ export class CompanionWorld implements World {
       for (const item of this.state.workShares) {
         if (Date.parse(item.dueAt) <= now.getTime()) push('work:' + item.workId, item.reason, 'creative', 0.74);
       }
+      const invitation=this.roomInvitation(now);
+      if (invitation) push(invitation.key,invitation.reason,'memory',.61);
     }
     if (!out.length) return;
     out.sort((a, b) => b.salience - a.salience);
@@ -1841,7 +2189,7 @@ export class CompanionWorld implements World {
 
   /** 背景念头：便宜的评估，不调用模型；shadow 只记，act 允许写日记/休息。 */
   private scheduleCognition(now: Date): void {
-    if (this.gameEngaged()) return;
+    if (this.roomEngaged()) return;
     const cfg = this.cfg();
     const mode = cfg.cognitionMode;
     if (!mode || mode === 'off') return;
@@ -1956,7 +2304,7 @@ export class CompanionWorld implements World {
 
   /** 处理到期意图。只有明确开启发送的联系意图才进入主动复核。 */
   private async processIntentions(now: Date): Promise<void> {
-    if (this.gameEngaged()) return;
+    if (this.roomEngaged()) return;
     if (Date.parse(this.state.restUntil) > now.getTime()) return;
     const intentions = this.state.intentions ?? [];
     if (!intentions.length) return;
@@ -2386,8 +2734,14 @@ export class CompanionWorld implements World {
     return this.state.proactiveDay === p.date ? this.state.proactiveCount : 0;
   }
 
-  /** 冷启动从最近一页往回找，之后只检查新增游标。通知不能淹没上一条真实聊天。 */
   private probeLastUser(now: number): number | null {
+    const channel=this.probeChannelUser(now);
+    const room=this.state?.lastRoomInputAt;
+    return room && room<=now && room>(channel ?? 0) ? room : channel;
+  }
+
+  /** 冷启动从最近一页往回找，之后只检查新增游标。通知不能淹没上一条真实聊天。 */
+  private probeChannelUser(now: number): number | null {
     const store = this.host?.store;
     if (!store) return this.lastUserAt;
     try {
@@ -2450,7 +2804,7 @@ export class CompanionWorld implements World {
       }
     }
     const stats = this.memoryStore.stats();
-    if (stats.records === 0 && stats.events === 0) return;
+    if (stats.records === 0 && stats.events === 0 && !this.roomHistory()) return;
     if (p.hour === 3 && p.minute >= 30 && this.state.lastConsolidateDay !== p.date
       && this.canAttempt(this.state.consolidateAttemptAt)) {
       void this.runConsolidation(p).catch((error) => this.nightlyFailed('巩固', error));
@@ -2614,6 +2968,7 @@ export class CompanionWorld implements World {
   }
 
   private consolidatePlanText(): string {
+    const shared=this.roomHistory(6);
     const events = this.memoryStore.recentEvents(24, 30)
       .map((event) => `- ${formatLocal(event.ts, this.tz()).slice(11, 16)} ${event.text.slice(0, 120)}`)
       .join(NL);
@@ -2635,6 +2990,8 @@ export class CompanionWorld implements World {
       '【夜间整理】',
       '过去 24 小时的人话：',
       events || '（没有）',
+      ...(shared ? ['已结束的私人共同经历（客观记录，不是对方的话）：',shared,
+        '有意义才整理为 episode。相似棋局可合成一条，不猜心情，不逐盘记流水账。已有记录不要重写。'] : []),
       '未完成的约定/话头：',
       threads || '（没有）',
       '快忘的重要记忆（可以自然复习/确认，也可以忽略）：',
@@ -2689,7 +3046,9 @@ export class CompanionWorld implements World {
   }
 
   private async maybeProactive(now: Date): Promise<boolean> {
-    if (this.gameEngaged()) return false;
+    if (this.roomEngaged()) return false;
+    if (this.state.lastRoomEndAt && this.state.lastRoomEndAt <= +now
+      && +now - this.state.lastRoomEndAt < this.cfg().idleGateMin * 60_000) return false;
     if (this.proactiveInFlight || Date.parse(this.state.restUntil) > now.getTime()) return false;
     this.proactiveInFlight = true;
     try {
@@ -2716,7 +3075,8 @@ export class CompanionWorld implements World {
     const lastUserAt = this.probeLastUser(now.getTime());
     if (lastUserAt === null) return false;
     const minIdle = Math.max(30, Math.min(1440, Number(cfg.heartbeatMinIdleMinutes) || 120));
-    if (now.getTime() - lastUserAt < minIdle * 60_000) return false;
+    const idleMs = +now - this.idleSince(lastUserAt, now);
+    if (idleMs < minIdle * 60_000) return false;
     const p = localParts(now, this.tz());
     if (this.state.sleeping || inWindow(p.minutes, cfg.quietStart, cfg.quietEnd)) return false;
     const cap = Number(cfg.proactiveDailyCap) || 0;
@@ -2742,7 +3102,7 @@ export class CompanionWorld implements World {
     this.mind('proactive', '低优先心跳：忽然想看看你在不在', {
       source: 'heartbeat',
       chance,
-      idleMinutes: Math.round((now.getTime() - lastUserAt) / 60_000),
+      idleMinutes: Math.round(idleMs / 60_000),
     });
     return true;
   }
@@ -2754,7 +3114,7 @@ export class CompanionWorld implements World {
     const lastUserAt = this.probeLastUser(now.getTime());
     if (lastUserAt === null) return false;
     const afterMinutes = Math.max(1, Math.min(240, Number(cfg.screenProbeAfterMinutes) || 10));
-    if (now.getTime() - lastUserAt < afterMinutes * 60_000) return false;
+    if (now.getTime() - this.idleSince(lastUserAt, now) < afterMinutes * 60_000) return false;
     const p = localParts(now, this.tz());
     if (this.state.sleeping || inWindow(p.minutes, cfg.quietStart, cfg.quietEnd)) return false;
     const userIso = new Date(lastUserAt).toISOString();
@@ -2796,7 +3156,7 @@ export class CompanionWorld implements World {
   }
 
   private async maybeProactiveInner(now: Date): Promise<boolean> {
-    if (this.gameEngaged()) return false;
+    if (this.roomEngaged()) return false;
     const cfg = this.cfg();
     if (this.cancelDisabledShares()) return false;
     if (!this.host || !cfg.proactiveEnabled) return false;
@@ -2821,6 +3181,13 @@ export class CompanionWorld implements World {
       at: watchReview.dueAt ?? watchReview.at,
     } : pending;
     if (!trigger) return false;
+    if (trigger.key.startsWith('room:') && (this.togetherActive || !this.localRoomAudience() ||
+      (trigger.key.startsWith('room:resume:') && ![this.gomoku.snapshot(),this.chess.snapshot('chess'),this.chess.snapshot('xiangqi')]
+        .some(b=>b.status==='playing' && b.turn==='player' && trigger.key==='room:resume:'+b.id)))) {
+      this.state.pendingTrigger=null;
+      this.save(true);
+      return false;
+    }
     if (this.discardStaleAnniversary(p.date)) return false;
     const at = Date.parse(trigger.at);
     const group = trigger.source === 'qq' ? /^qq:group:(\d+):(-?\d+)$/.exec(trigger.key) : null;
@@ -3095,6 +3462,9 @@ export class CompanionWorld implements World {
       `精力 ${Math.round(this.state.energy)}/100，心情${moodLabel(this.state.mood)}，在${this.state.location}，正在${this.state.activity}`,
     ];
     if (this.state.sleepDebtMinutes >= 1) bits.push(`你自己还欠约 ${Math.round(this.state.sleepDebtMinutes)} 分钟睡眠，空闲时可以补觉`);
+    const look=this.petLook.current(), recent=this.localRoomAudience()?this.roomHistory():'';
+    if (look) bits.push('通话装扮：'+look);
+    if (recent) bits.push('近期共同经历：'+recent);
     if (cur) bits.push(`当前日程：${agendaLine(cur)}`);
     if (next) bits.push(`下一件：${agendaLine(next)}`);
     return `${bits.join('；')}。`;
@@ -3279,7 +3649,7 @@ export class CompanionWorld implements World {
   }
 
   private async togetherOpen(input: string): Promise<Record<string, unknown>> {
-    if (this.gameEngaged()) throw new Error('请先退出棋局');
+    if (this.roomEngaged()) throw new Error('请先结束通话或退出棋局');
     const value = input.trim();
     let url = value || 'https://www.bilibili.com/';
     let bvid = '';
@@ -3958,7 +4328,7 @@ export class CompanionWorld implements World {
   }
 
   private idleContext(now: Date) {
-    if (this.gameEngaged()) return null;
+    if (this.roomEngaged()) return null;
     if (!this.host || this.stopped || !this.cfg().idleActivitiesEnabled || this.state.sleeping
       || this.togetherActive || this.state.energy < 35 || Date.parse(this.state.restUntil) > now.getTime()) return null;
     const p = localParts(now, this.tz());
@@ -3966,10 +4336,11 @@ export class CompanionWorld implements World {
     const activity = agenda?.title ?? this.state.activity;
     if (/开会|上课|工作|忙|面试|考试/.test(activity)) return null;
     const lastUser = this.probeLastUser(now.getTime());
-    if (now.getTime() - (lastUser ?? this.biliSelfWatchStartedAt) < BILI_SELF_WATCH_IDLE_MS) return null;
+    const idleSince = this.idleSince(lastUser ?? this.biliSelfWatchStartedAt, now);
+    if (now.getTime() - idleSince < BILI_SELF_WATCH_IDLE_MS) return null;
     const period = p.hour < 6 ? '夜深' : p.hour < 11 ? '上午' : p.hour < 14 ? '午间' : p.hour < 18 ? '下午' : '晚上';
     const mood = moodLabel(this.state.mood);
-    const cue = JSON.stringify([period, agenda?.time, activity, mood, lastUser]);
+    const cue = JSON.stringify([period, agenda?.time, activity, mood, idleSince]);
     return { p, period, activity, mood, cue };
   }
 
@@ -4046,6 +4417,7 @@ export class CompanionWorld implements World {
         this.writingEnabled() ? '想创作时改用 companion_work，沿用本次编号。可以开篇、续写、修稿、搁置、恢复或完结。list 翻书架、read 读一章不消耗机会。想分享时才写 share_note，也可以改天再决定。' : '',
         this.writingEnabled() ? this.shelf.prompt() : '',
         selfieMenu,
+        this.state.roomMoments?.length && this.localRoomAudience() ? '近期共同经历（可在手记中自然回想，也可略过）：'+this.roomHistory() : '',
         period + '，日程或手头的事：' + activity + '。心情' + mood + '，精力 ' + this.state.energy + '。',
         '想想自己现在想做什么。兴趣、刚忙完、单纯想逛逛都可以，不必和主人聊过。不想做就选 skip。决定和理由留在工具里，同批有主人消息照常回应。',
         'journal：可先用 companion_journal 的 today 查看今天写过什么，再附 text 写一笔生活手记。接得上的事可以追记。正文最多 400 字。',
@@ -4104,7 +4476,7 @@ export class CompanionWorld implements World {
           || /https?:|[\r\n]|\[CQ:|[0-9]{6}/i.test(args.scene)) return '请只用简短的一句话描述自己的构图，别附隐私或链接。';
       this.idleOpportunity = null;
       try {
-        const id = await this.selfies.take(day, this.state.activity, args.scene.trim(), this.visionAbort.signal);
+        const id = await this.selfies.take(day, this.state.activity, args.scene.trim(), this.visionAbort.signal, this.petLook.current());
         this.photoReview = { id, offer };
         this.mind('action', '自拍已存入相册', {photoId:id});
         const text = '已生成一张自拍，photo_id=' + id + '。暂存本地。用同一活动编号选 keep 留存、discard 放弃'
@@ -5224,16 +5596,18 @@ public static class IdleCheck {
     if (!query) return '要查什么？给一个关键词。';
     const limit = Math.min(10, Math.max(1, Number(args.limit) || 5));
     const scopeArg = trimText(args.scope, 40);
+    const local = !scopeArg && (this.roomTurn.size > 0 || this.localRoomAudience());
     const hits = this.memoryStore.search(query, {
       limit,
-      // 默认只查当前会话，避免群聊/私聊串域；scope:"*" 才查全库。
-      scope: scopeArg === '*' ? undefined : (scopeArg || this.activeScope()),
+      // 桌宠文字、语音和私人房间可以互相接续。QQ 按原会话隔离。
+      scope: scopeArg === '*' || local ? undefined : (scopeArg || this.activeScope()),
+      scopes: local ? LOCAL_MEMORY_SCOPES : undefined,
       retentionDays: this.cfg().memoryRetentionDays,
       includeArchived: args.includeArchived === true,
       kinds: MEMORY_KINDS,
     });
     if (!hits.length) {
-      if (this.cfg().gitmemReadThrough) {
+      if (!this.roomTurn.size && this.cfg().gitmemReadThrough) {
         const legacy = searchGitmem(
           workspaceFor(this.ctx.botDir, this.cfg().gitmemWorkspace),
           query,
@@ -5264,7 +5638,9 @@ public static class IdleCheck {
     const id = trimText(args.id, 128);
     if (!id) return this.fail('要读哪条？id 不能为空。');
     const record = this.memoryStore.read(id);
-    if (!record) return this.fail(`没找到记忆 ${id.slice(0, 12)}。`);
+    if (!record || (this.roomTurn.size && !LOCAL_MEMORY_SCOPES.includes(record.scope))) {
+      return this.fail(`没找到记忆 ${id.slice(0, 12)}。`);
+    }
     const versions = record.versions?.length
       ? record.versions
       : [{ version: record.version ?? 1, text: record.text, observedAt: record.ts, status: record.details?.status }];
@@ -5474,6 +5850,7 @@ public static class IdleCheck {
   }
 
   private activeScope(): string {
+    if (this.roomTurn.size) return MAIN_KEY;
     return this.memoryStore.lastHumanEvent(120)?.scope ?? MAIN_KEY;
   }
 
@@ -5594,7 +5971,7 @@ public static class IdleCheck {
 
   /** 空闲胡思乱想：每天有限次数，写低权重 episode（tag musing），不主动发消息。 */
   private async maybeMuse(now: Date): Promise<void> {
-    if (this.gameEngaged()) return;
+    if (this.roomEngaged()) return;
     if (Date.parse(this.state.restUntil) > now.getTime()) return;
     const cfg = this.cfg();
     const enabled = cfg.musingEnabled !== false;
@@ -5611,7 +5988,7 @@ public static class IdleCheck {
     if (this.state.sleeping || inWindow(p.minutes, cfg.quietStart, cfg.quietEnd)) return;
     const lastUserAt = this.probeLastUser(now.getTime());
     if (!lastUserAt) return;
-    const idleHours = (now.getTime() - lastUserAt) / 3_600_000;
+    const idleHours = (now.getTime() - this.idleSince(lastUserAt, now)) / 3_600_000;
     if (idleHours < idleNeed) return;
     if (this.state.lastMusingAt && now.getTime() - Date.parse(this.state.lastMusingAt) < idleNeed * 3_600_000) return;
     const seeds = this.musingSeeds();

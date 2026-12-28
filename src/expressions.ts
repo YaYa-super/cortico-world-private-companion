@@ -171,7 +171,7 @@ export class ExpressionBook {
     const byId = new Map(events.map(e => [e.id, e]));
     const items = this.rows.filter(row => permitted(row.scope, cfg)).map(row => ({
       id: row.id, title: row.position + '的「' + row.phrase + '」', context: row.scene, advice: advice(row),
-      source: row.scope === 'desktop' ? '桌宠私聊' : 'QQ 私聊',
+      source: row.scope === 'desktop' ? '本机私聊' : 'QQ 私聊',
       count: row.count, status: row.disabled ? 'disabled' : row.adopted ? 'active' : 'pending',
       examples: row.evidence.flatMap(id => {
         const e = byId.get(id);

@@ -1,4 +1,4 @@
-/** 只从可核对的本人原话整理。保留来源事件编号，不复制私聊原文到纪念日或主动提示。 */
+/** 根据本人原话或可核对的房间记录整理。保留来源编号，不复制私聊原文到纪念日或主动提示。 */
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -28,11 +28,34 @@ const milestones: [string, RegExp][] = [
   ['第一次一起看视频', /^(?:一起|共同)?看(?:完了?|了)?(?:B站|哔哩哔哩)?(?:的)?视频$/i],
   ['第一次一起看电影', /^(?:一起|共同)?看(?:完了?|了)?电影$/],
   ['第一次一起玩游戏', /^(?:一起|共同)?(?:玩|打)了?游戏$/],
+  ['第一次下国际象棋', /^(?:一起|共同)?(?:下|玩)了?(?:一盘|一局)?国际象棋$/],
+  ['第一次下中国象棋', /^(?:一起|共同)?(?:下|玩)了?(?:一盘|一局)?中国象棋$/],
+  ['第一次下五子棋', /^(?:一起|共同)?(?:下|玩)了?(?:一盘|一局)?五子棋$/],
   ['第一次语音通话', /^(?:打了?)?(?:语音电话|语音通话|电话|通话)$/],
   ['第一次视频通话', /^(?:打了?)?(?:视频电话|视频通话)$/],
   ['第一次完成约定', /^(?:一起|共同)?(?:兑现|完成|实现)了?(?:我们|这|那|一个)?(?:的)?(?:约定|承诺)$/],
   ['第一次共同创作', /^(?:一起|共同)(?:写|创作)(?:完了?|了)?(?:小说|故事|作品)$/],
 ];
+
+// 插件可能在相识多年后才启用，房间记录只说明第一次留档。不同棋种分别计算。
+const roomTitles = {
+  call: '首次记录的通话', chess: '首次记录的国际象棋对局',
+  xiangqi: '首次记录的中国象棋对局', gomoku: '首次记录的五子棋对局',
+};
+const explicitKinds = new Map([
+  [roomTitles.call, ['第一次语音通话', '第一次视频通话']],
+  [roomTitles.chess, ['第一次下国际象棋']],
+  [roomTitles.xiangqi, ['第一次下中国象棋']],
+  [roomTitles.gomoku, ['第一次下五子棋']],
+]);
+function sameKind(a: string, b: string): boolean {
+  return a === b || !!explicitKinds.get(a)?.includes(b) || !!explicitKinds.get(b)?.includes(a);
+}
+function filed(rows: Anniversary[], item: Evidence) {
+  return rows.some(row => row.sources.some(s => s.eventId === item.eventId
+    || (s.scope === item.scope && sameKind(s.kind, item.kind))));
+}
+
 const who = '(?:我们俩?|咱们俩?|我和你|你和我|我跟你|你跟我|咱俩)';
 const before = new RegExp('^(?:#[，,]?是?' + who + '|' + who + '(?:在|就)?#)(?:终于)?第一次(.+)$');
 const after = new RegExp('^' + who + '第一次(.+?)(?:是|是在|在)#$');
@@ -53,6 +76,11 @@ function validDate(value: unknown): value is string {
 /** 桌宠输入带 [typed]/[voice] 和昵称。QQ 同一个 senderKey 也会出现在群里，必须另核实信封。 */
 export function privateSource(event: Pick<RawEvent, 'source' | 'scope' | 'text'>): { scope: string; text: string } | null {
   if (typeof event.text !== 'string') return null;
+  // 仅接受由房间回调单独写入的本人原话，排除同名群聊和主会话中的工具事件。
+  if (event.scope === 'main' && /^companion\.(?:call|chess|xiangqi|gomoku)$/.test(event.source)) {
+    if (!event.text.trim() || /^\s*\[(?:QQ 群|群聊|群)\]/.test(event.text)) return null;
+    return { scope: 'desktop', text: event.text };
+  }
   if (event.source === 'desktop-pet' && /^desktop-pet\.(text|chat|voice)$/.test(event.scope)) {
     return { scope: 'desktop', text: event.text.replace(/^\[(?:typed|voice)\]\s*[^:\n]*:\s*/, '') };
   }
@@ -116,6 +144,18 @@ export class AnniversaryBook {
     return this.rows.map(({ id, title, date, ignored }) => ({ id, title, date, ignored }));
   }
 
+  recordRoom(kind: keyof typeof roomTitles, id: string, at: Date, tz: string): boolean {
+    if (this.damaged || !Object.hasOwn(roomTitles, kind) || typeof id !== 'string'
+      || !/^[a-zA-Z0-9:_-]{1,128}$/.test(id) || !Number.isFinite(at.getTime())) return false;
+    const date = localParts(at, tz).date;
+    if (!validDate(date)) return false;
+    const title = roomTitles[kind];
+    const source = { eventId: 'room:' + kind + ':' + id, at: at.toISOString(), scope: 'desktop', kind: title, date };
+    if (filed(this.rows, source)) return false;
+    this.save([...this.rows, { id: randomUUID(), title, date, ignored: false, sources: [source] }]);
+    return true;
+  }
+
   collect(events: RawEvent[], tz: string, now = Date.now()): number {
     if (this.damaged) return 0;
     const rows = this.rows.slice();
@@ -123,8 +163,7 @@ export class AnniversaryBook {
       const item = evidence(event, tz, now);
       if (!item) continue;
       // 改名、调日期、忽略或合并均保留证据。再扫描旧对话不能推翻面板决定。
-      if (rows.some(row => row.sources.some(s => s.eventId === item.eventId
-        || (s.scope === item.scope && s.kind === item.kind)))) continue;
+      if (filed(rows, item)) continue;
       rows.push({ id: randomUUID(), title: item.kind, date: item.date, ignored: false, sources: [item] });
     }
     const added = rows.length - this.rows.length;
@@ -179,7 +218,7 @@ export class AnniversaryBook {
       const actions = text.replace(/\s+/g, '').split('第一次').slice(1)
         .map(fragment => milestone(fragment.replace(/^(?:和|跟)你/, '').split(/[。，！？!?,]/)[0]));
       return this.rows.some(row => row.sources.some(s => s.scope === scope
-        && (actions.includes(s.kind) || text.includes(s.kind) || text.includes(row.title))));
+        && (actions.some(kind => kind && sameKind(kind, s.kind)) || text.includes(s.kind) || text.includes(row.title))));
     };
     // 保留普通的往年回忆。不能借普通经历再次提醒已经修正或忽略的同一事件。
     const past = records.filter(r => r.kind === 'episode' && !r.archived && r.reviewStatus === 'approved'

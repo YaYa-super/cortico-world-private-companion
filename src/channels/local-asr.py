@@ -22,6 +22,16 @@ def main():
     model = WhisperModel(model_dir, device=device, compute_type="int8_float16" if device == "cuda" else "int8",
                          local_files_only=True, cpu_threads=4)
     import numpy as np
+    if audio == "--call":
+        # One request at a time. No files or cross-utterance conditioning.
+        import base64
+        for line in sys.stdin.buffer:
+            raw = base64.b64decode(line.strip(), validate=True)
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            segments, _ = model.transcribe(samples, vad_filter=True, beam_size=1, condition_on_previous_text=False)
+            print(json.dumps("".join(s.text for s in segments).strip(), ensure_ascii=True), flush=True)
+            del raw, samples, segments, line
+        return
     with wave.open(audio, "rb") as wav:
         if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
             raise ValueError("Expected 16 kHz mono PCM")

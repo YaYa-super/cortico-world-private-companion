@@ -47,8 +47,18 @@ const EVENTS: EventDescribe[] = [
   },
 
   {
+    type: 'companion.call',
+    description: { zh: '私人来电、通话发言、授权观察或安静时的自主判断。', en: 'Private call, speech, permitted observation or pause.' },
+    trigger: 'flush',
+  },
+  {
     type: 'companion.gomoku',
     description: { zh: '私人五子棋对局的新回合或聊天。', en: 'A move or chat in a private Gomoku game.' },
+    trigger: 'flush',
+  },
+  {
+    type: 'companion.chess',
+    description: { zh: '私人国际象棋或中国象棋局面、回合与聊天。', en: 'Position, move or chat in a private chess or xiangqi game.' },
     trigger: 'flush',
   },
   {

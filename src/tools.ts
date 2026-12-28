@@ -3,6 +3,7 @@
  * 单独放一个文件，是为了让 describe（扩展自描述）和运行时工具表共用同一份定义，不会漂。
  */
 import { INTEREST_LIMIT } from './idle-activities.ts';
+import { callFaces, callGestures } from './call-reactions.js';
 import type { ToolSpec } from 'cortico/core/types.ts';
 
 const obj = (properties: Record<string, unknown>, required: string[]): Record<string, unknown> => ({
@@ -14,8 +15,22 @@ const obj = (properties: Record<string, unknown>, required: string[]): Record<st
 
 export const TOOL_SPECS: ToolSpec[] = [
   {
+    name: 'companion_call',
+    description: '私人视频通话。invite 邀请，accept/decline 接听或拒接。reply 说一句，silence 只用于主动观察或安静时决定不出声，hangup 说完告别后挂断。设备和主动观察只能由用户开启。',
+    parameters: obj({
+      action: { type: 'string', enum: ['invite','accept','decline','reply','silence','hangup'] },
+      callId: { type: 'string', description: '除 invite 外照抄当前来电或通话编号' },
+      turn: { type: 'integer', minimum: 0, description: 'reply、silence、hangup 必须照抄本轮编号' },
+      text: { type: 'string', maxLength: 400, description: 'reply、hangup 必填简短口语，邀请和接听可附一句问候。silence 不填' },
+      face: { type: 'string', enum: callFaces, description: '接听、回复或道别时可随口语附一个自然表情。不必每句都选。' },
+      gesture: { type: 'string', enum: callGestures, description: '随口语可选一个手势，nod 点头、shake 摇头、wave 挥手、bow 鞠躬。' },
+    }, ['action']),
+    tags: ['write'],
+    usage: '通话只在房间内回应，一轮调一次。自然停顿不用硬找话说，过期不重试。私聊中可以邀请，不在群里发起。',
+  },
+  {
     name: 'companion_gomoku',
-    description: '私人五子棋面板。invite 邀请，get 看棋盘和聊天，move 落一子，chat 聊一句。以返回的局面和胜负为准。',
+    description: '私人棋室的五子棋。invite 邀请，get 看棋盘和聊天，move 落一子，chat 聊一句。以返回的局面和胜负为准。',
     parameters: obj({
       action: { type: 'string', enum: ['invite','get','move','chat'] },
       gameId: { type: 'string', description: 'move/chat 必填当前棋局编号' },
@@ -24,7 +39,21 @@ export const TOOL_SPECS: ToolSpec[] = [
       text: { type: 'string', description: 'chat 必填，邀请或落子也可带一句话' },
     }, ['action']),
     tags: ['write'],
-    usage: '私聊可邀请用户去五子棋面板，等对方开局。每次只下自己的一手，棋局内回复不另发。',
+    usage: '私聊可邀请用户去「棋室」下五子棋，等对方开局。轮到你就按当前盘面直接 move 一子，可附 text。成功即停，不另发消息。',
+  },
+  {
+    name: 'companion_chess',
+    description: '私人国际象棋和中国象棋。invite 邀请，get 读取当前棋盘、己方、手数和合法着，move 走棋，chat 对局内聊天。只按当前局面走，切勿凭历史猜测。',
+    parameters: obj({
+      action: { type: 'string', enum: ['invite','get','move','chat'] },
+      kind: { type: 'string', enum: ['chess','xiangqi'], description: '邀请或查询时选 chess 国际象棋或 xiangqi 中国象棋。两种棋各保留一盘。' },
+      gameId: { type: 'string', description: 'move/chat 照抄本局编号，悔棋后编号会变' },
+      ply: { type: 'integer', minimum: 0, description: 'move 时照抄已走的总手数' },
+      at: { type: 'string', description: 'move 选本回合合法着的坐标如 e2e4、a7a8q、b2e2，也可用本回合编号如 #1' },
+      text: { type: 'string', description: 'chat 必填，邀请或落子时可附短句' },
+    }, ['action']),
+    tags: ['write'],
+    usage: '轮到你就从本手合法着中直接 move 一手，照抄 gameId 和 ply，at 可填 #1 等编号，附言用 text。仅局面过期或不全时先 get，成功即停，不另发消息。',
   },
   {
     name: 'companion_idle_decide',
@@ -77,7 +106,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'companion_state',
     description:
-      '查看或修改你自己此刻的状态：精力、心情、正在做什么、在哪。'
+      '查看或修改你自己此刻的状态：精力、心情、正在做什么、在哪。私聊时还可查看近期共同经历和已确认的通话装扮。'
       + 'action=get 只读；action=update 只改传入的字段。状态是你自己的，不要把清单念给对方听。',
     parameters: obj(
       {
@@ -804,7 +833,9 @@ export const TOOL_SUMMARIES: Record<string, string> = {
   companion_idle_decide: '为这次空闲选择一项活动，也可以跳过。',
   companion_work: '在空闲时独立创作、翻阅作品或考虑分享。',
   companion_selfie: '按意愿生成、留存或预约私发一张角色自拍。',
+  companion_call: '在私人通话面板邀请、接听、回复或挂断。',
   companion_gomoku: '邀请、查看棋盘、对弈或在棋局内聊天。',
+  companion_chess: '邀请下国际象棋或中国象棋，读盘、走棋或在棋局内聊天。',
   companion_state: '查看/修改角色自己的精力、心情、在做什么。',
   companion_agenda: '查看/安排今天的节目单。',
   companion_profile: '读写关系卡：称呼、关系、生日、偏好。',

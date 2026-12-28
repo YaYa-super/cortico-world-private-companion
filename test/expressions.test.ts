@@ -62,7 +62,7 @@ test('夜间整理归纳不同场景的惯用短语。例句来自证据编号�
   assert.match(laugh.advice, /乐出泡泡/);
   assert.equal(laugh.count, 3);
   assert.equal(laugh.status, 'pending');
-  assert.equal(laugh.source, '桌宠私聊');
+  assert.equal(laugh.source, '本机私聊');
   assert.ok(laugh.examples.some((e: string) => e.includes(jokes[1])));
   const data = readFileSync(join(w.dataDir, 'expressions.json'), 'utf8');
   assert.ok(data.includes(w.memoryStore.recentEvents(24 * 30)[0].id));

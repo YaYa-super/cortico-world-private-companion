@@ -1002,7 +1002,7 @@ export class MemoryStore {
   }
 
   search(query: string, opts: {
-    limit?: number; scope?: string; kinds?: MemoryKind[]; retentionDays?: number; includeArchived?: boolean;
+    limit?: number; scope?: string; scopes?: readonly string[]; kinds?: MemoryKind[]; retentionDays?: number; includeArchived?: boolean;
   } = {}): MemoryHit[] {
     const raw = normalize(query);
     if (!raw) return [];
@@ -1019,6 +1019,7 @@ export class MemoryStore {
     for (const record of this.records) {
       if (record.reviewStatus !== 'approved') continue;
       if (record.archived && !opts.includeArchived) continue;
+      if (opts.scopes && !opts.scopes.includes(record.scope)) continue;
       if (opts.scope && scopeKey(record.scope) !== scopeKey(opts.scope)) continue;
       if (!allowed.includes(record.kind)) continue;
       docs.push({
@@ -1030,6 +1031,7 @@ export class MemoryStore {
       for (const event of this.events) {
         const t = Date.parse(event.ts);
         if (Number.isFinite(t) && t < cutoff) continue;
+        if (opts.scopes && !opts.scopes.includes(event.scope)) continue;
         if (opts.scope && scopeKey(event.scope) !== scopeKey(opts.scope)) continue;
         docs.push({
           kind: 'episode', text: event.text, ts: event.ts, scope: event.scope,

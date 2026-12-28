@@ -44,6 +44,9 @@ export function evaluate(input: GateInput): GateResult {
     }
   }
   const gate = Math.max(0, Number(cfg.idleGateMin) || 0);
+  if (state.lastRoomEndAt && state.lastRoomEndAt <= +now && +now - state.lastRoomEndAt < gate * 60_000) {
+    return { ok: false, blockedBy: '刚结束通话或棋局', code: 'idle' };
+  }
   if (input.lastUserAt && gate > 0 && now.getTime() - input.lastUserAt < gate * 60_000) {
     return { ok: false, blockedBy: '对方刚说过话', code: 'idle' };
   }

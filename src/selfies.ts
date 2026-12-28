@@ -163,13 +163,14 @@ export class SelfieAlbum {
 
   hasPending() { return this.index.items.some(p => p.status === 'pending'); }
 
-  async take(day: string, activity: string, scene: string, signal: AbortSignal) {
+  async take(day: string, activity: string, scene: string, signal: AbortSignal, recentLook = '') {
     if (!this.canTake(day)) throw new Error('本次不能生图。');
     // 发出请求前落盘。失败、超时、进程退出一律不自动退还次数。
     this.commit({...this.index, day, attempts: (this.index.day === day ? this.index.attempts : 0) + 1});
     this.generating = true;
     try {
-      const {bytes,mime} = await this.generate({...this.options(), activity, scene}, signal);
+      const opts = this.options();
+      const {bytes,mime} = await this.generate({...opts, outfit:opts.outfit.trim() || recentLook, activity, scene}, signal);
       if (!Object.hasOwn(types,mime) || !bytes.length || signal.aborted || !this.ctx.cfg.selfieEnabled)
         throw new Error('生成已结束。');
       const p:Photo = {id:randomUUID().replaceAll('-',''), at:new Date().toISOString(), caption:scene, mime, status:'saved'};

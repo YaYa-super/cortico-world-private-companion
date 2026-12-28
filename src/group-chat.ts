@@ -84,7 +84,7 @@ export class GroupChat {
       const rows = store.range ? store.range({ fromCursor: from + 1, toCursor: this.cursor, origin: 'external' })
         : Array.from({ length: this.cursor - from }, (_, i) => store.get(from + i + 1));
       if (rows.some(e => !e || (e.contextDelivery !== 'archive-only' && (
-        (e.source === 'companion' && e.type === 'companion.gomoku')
+        (e.source === 'companion' && (e.type === 'companion.call' || e.type === 'companion.gomoku' || e.type === 'companion.chess'))
         || (isHumanEvent(e) && !isGroupEvent(e)))))) this.mixed = true;
     } catch { this.mixed = true; }
   }

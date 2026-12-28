@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GomokuRoom } from '../src/gomoku.ts';
@@ -19,6 +19,53 @@ function game(t: TestContext) {
   };
   return { room, ui, fish, dir };
 }
+
+test('五子棋困难开局与局中切换，重启仍有不消耗的落子提示，空白附言不影响提交', t => {
+  const { room, ui, fish, dir } = game(t);
+  assert.equal(room.movePrompt(),null);
+  assert.throws(()=>ui('difficulty',{ hard:true }),/没有进行/);
+  assert.throws(()=>ui('start',{ first:'assistant',hard:1 }),/布尔/);
+  const start = ui('start',{ first:'assistant',hard:true })!;
+  assert.equal(start.hard,true);
+  assert.match(room.movePrompt()!,/困难模式/);
+  assert.throws(()=>ui('difficulty',{hard:false,rev:start.rev-1}),/已更新/);
+  assert.throws(()=>ui('difficulty',{hard:false,gameId:'expired'}),/已更新/);
+  for (const hard of [undefined,null,0,'false']) assert.throws(()=>ui('difficulty',{hard}),/布尔/);
+  assert.deepEqual(room.snapshot(),start);
+  const normal = ui('difficulty',{ hard:false })!;
+  assert.equal(normal.id,start.id);
+  assert.equal(normal.rev,start.rev+1);
+  assert.deepEqual(normal.moves,[]);
+  const recovery = room.movePrompt()!;
+  assert.match(recovery,/普通模式/);
+  assert.equal(room.movePrompt(),recovery);
+  assert.deepEqual(room.snapshot(),normal);
+  assert.match(room.takePrompt()!,/普通模式/);
+  assert.equal(room.takePrompt(),null);
+  assert.equal(new GomokuRoom(dir).movePrompt(),recovery);
+  const example = JSON.parse(recovery.match(/\{"action":"move"[^}]+\}/)![0]);
+  assert.deepEqual(example,{action:'move',gameId:normal.id,ply:0,at:'H8'});
+  room.assistant({ ...example,text:' \t ' });
+  room.assistant(example);
+  assert.equal(room.movePrompt(),null);
+  assert.deepEqual(room.snapshot().moves,[{ by:'assistant',at:'H8' }]);
+  assert.equal(room.snapshot().chat.length,0);
+  ui('difficulty',{ hard:true });
+  assert.equal(room.takePrompt(),null);
+  ui('move',{ at:'H9' });
+  assert.match(new GomokuRoom(dir).movePrompt()!,/困难模式/);
+  ui('difficulty',{ hard:false });
+  ui('difficulty',{ hard:true });
+  assert.match(room.takePrompt()!,/困难模式/);
+  fish('move',{ at:'I9' });
+  const undone = ui('undo')!;
+  assert.equal(undone.hard,true);
+  assert.deepEqual(new GomokuRoom(dir).snapshot(),undone);
+  ui('resign');
+  assert.equal(room.movePrompt(),null);
+  assert.throws(()=>ui('difficulty',{ hard:false }),/没有进行/);
+  assert.equal(ui('start',{ first:'player' })!.hard,false);
+});
 
 test('鱼鱼邀请由玩家接受，轮询按版本返回，玩家后手只触发一次开局提醒', t => {
   const { room, ui, fish } = game(t);
@@ -124,6 +171,88 @@ test('扩展热重载后，旧实例迟到的落子不能覆盖新棋局', t => 
   assert.deepEqual(new GomokuRoom(dir).snapshot(), next);
 });
 
+test('悔一轮保留鱼鱼先手，重下相同手数也会拦截旧应手和台词', t => {
+  const { dir, ui, fish, room } = game(t);
+  assert.match(fish('get'), /棋室里的五子棋/);
+  ui('start', { first: 'assistant' });
+  fish('move', { at: 'H8', text: '我先走' });
+  assert.equal(room.snapshot().canUndo, false);
+  assert.throws(() => ui('undo'), /暂无/);
+  const played = ui('move', { at: 'H9' })!;
+  assert.equal(played.canUndo, true);
+  const undone = ui('undo')!;
+  assert.notEqual(undone.id, played.id);
+  assert.equal(room.takePrompt(), null);
+  assert.equal(undone.turn, 'player');
+  assert.equal(undone.canUndo, false);
+  assert.deepEqual(undone.moves, [{ at:'H8', by:'assistant' }]);
+  ui('move', { at:'I9' });
+  assert.match(fish('move', { gameId:played.id, at:'I8' }), /过期/);
+  assert.match(fish('chat', { gameId:played.id, text:'旧回复' }), /过期/);
+  assert.match(fish('chat', { ply:1, text:'旧手数' }), /更新/);
+  ui('chat', { text:'换一手' });
+  fish('move', { at:'I8', text:'这里' });
+  assert.deepEqual(room.snapshot().chat.map(m => m.ply), [1,2,3]);
+  const rollback = ui('undo')!;
+  assert.deepEqual(rollback.chat.map(m => m.ply), [1,-1,-1]);
+  assert.deepEqual(rollback.moves, undone.moves);
+  assert.deepEqual(new GomokuRoom(dir).snapshot(), rollback);
+  ui('move', { at:'K8' });
+  ui('computer');
+  assert.deepEqual(ui('undo')!.moves, undone.moves);
+});
+
+test('普通终局能撤回胜着并复原胜线，认输后保留棋盘且不能悔棋', t => {
+  const { dir, ui, fish, room } = game(t);
+  assert.throws(() => ui('resign'), /没有/);
+  ui('start', { first: 'player' });
+  for (let i=1; i<=4; i++) {
+    ui('move', { at:'A'+i });
+    fish('move', { at:'C'+i });
+  }
+  const won = ui('move', { at:'A5' })!;
+  assert.equal(won.canUndo, true);
+  assert.equal(won.line.length, 5);
+  assert.throws(() => ui('resign'), /没有/);
+  const rollback = ui('undo')!;
+  assert.equal(rollback.moves.length, 8);
+  assert.deepEqual(rollback.line, []);
+  assert.equal(rollback.reason, '');
+  assert.equal(rollback.winner, null);
+  assert.deepEqual(new GomokuRoom(dir).snapshot(), rollback);
+  assert.deepEqual(ui('move', { at:'A5' })!.line, won.line);
+  ui('undo');
+  const resigned = ui('resign')!;
+  assert.deepEqual(resigned.moves, rollback.moves);
+  assert.deepEqual(resigned.line, []);
+  assert.equal(resigned.winner, 'assistant');
+  assert.equal(resigned.status, 'finished');
+  assert.equal(resigned.reason, '认输');
+  assert.equal(resigned.turn, null);
+  assert.equal(resigned.canUndo, false);
+  assert.equal(room.active(), false);
+  assert.match(room.takePrompt()!, /玩家已认输/);
+  assert.throws(() => ui('undo'), /暂无/);
+  assert.deepEqual(new GomokuRoom(dir).snapshot(), resigned);
+  assert.equal(ui('start', { first:'assistant' })!.reason, '');
+});
+
+test('旧盘没有手数标记和撤回状态时安全恢复，不把旧台词算在当前手上', t => {
+  const { dir } = game(t);
+  const legacy = { id:'123456abcdef', rev:8, status:'playing', first:'player',
+    moves:[{by:'player',at:'G7'},{by:'computer',at:'H8'}], chat:[{by:'assistant',text:'看这里'}] };
+  writeFileSync(join(dir,'gomoku.json'), JSON.stringify(legacy));
+  const room = new GomokuRoom(dir);
+  assert.deepEqual(room.snapshot().moves, legacy.moves);
+  assert.equal(room.snapshot().hard,false);
+  assert.equal(room.snapshot().chat[0].ply, -1);
+  assert.equal(room.snapshot().canUndo, true);
+  const undone = room.invoke('gomoku', [{action:'undo',gameId:legacy.id,rev:legacy.rev}])!;
+  assert.equal(undone.moves.length, 0);
+  assert.equal(undone.chat[0].text, '看这里');
+  assert.deepEqual(new GomokuRoom(dir).snapshot(), undone);
+});
+
 test('横、纵、斜、反斜五连均判胜，终局禁止再落，换色重开可继续', t => {
   const { room, ui, fish, dir } = game(t);
   for (const line of ['A1 B1 C1 D1 E1', 'O1 O2 O3 O4 O5', 'A1 B2 C3 D4 E5', 'O1 N2 M3 L4 K5']) {
@@ -152,6 +281,9 @@ test('电脑只在手动选择后代下一手，优先成五和封堵，迟到�
   ui('computer');
   assert.deepEqual(room.snapshot().moves, [{ at: 'H8', by: 'computer' }]);
   assert.equal(room.takePrompt(), null);
+  assert.match(fish('get'), /你执黑/);
+  assert.match(fish('get'), /黑H8\*/);
+  assert.match(fish('get'), /^ 8 (?:\. ){7}X(?: \.){7}$/m);
   assert.throws(() => ui('computer'));
   for (let i = 1; i <= 4; i++) {
     ui('move', { at: 'A' + i });
@@ -168,8 +300,8 @@ test('电脑只在手动选择后代下一手，优先成五和封堵，迟到�
   assert.equal(room.snapshot().moves.at(-1)!.at, 'L5');
 });
 
-test('满盘无五连为和棋', t => {
-  const { ui, fish, room } = game(t);
+test('第 223 手无图读盘与重载后相同，继续到 225 手和棋', t => {
+  const { ui, fish, room, dir } = game(t);
   ui('start', { first: 'player' });
   const black: string[] = [], white: string[] = [];
   for (let y = 0; y < 15; y++) for (let x = 0; x < 15; x++) {
@@ -177,6 +309,25 @@ test('满盘无五连为和棋', t => {
   }
   black.forEach((at, i) => {
     ui('move', { at });
+    if (i === 111) {
+      const prompt = room.takePrompt()!;
+      assert.match(prompt, /ply=223.*你执白/);
+      assert.match(prompt, /^   A B C D E F G H I J K L M N O$/m);
+      const rows = prompt.split('\n').filter(line => /^ ?\d+ [XO.]/.test(line));
+      assert.equal(rows.length, 15);
+      for (const [y, row] of rows.entries()) {
+        const expected = [...'ABCDEFGHIJKLMNO'].map(col => {
+          const square = col + (y + 1);
+          return black.slice(0,112).includes(square) ? 'X' : white.slice(0,111).includes(square) ? 'O' : '.';
+        });
+        assert.equal(row, String(y+1).padStart(2) + ' ' + expected.join(' '));
+      }
+      const restored = new GomokuRoom(dir).assistant({action:'get'});
+      assert.ok(restored.includes(rows.join('\n')));
+      assert.ok(prompt.includes('黑' + black[111]));
+      assert.doesNotMatch(prompt, /黑A1\b/);
+      assert.ok(prompt.length < 850);
+    }
     if (white[i]) fish('move', { at: white[i] });
   });
   assert.equal(room.snapshot().moves.length, 225);
