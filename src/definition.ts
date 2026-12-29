@@ -110,6 +110,11 @@ const EVENTS: EventDescribe[] = [
     trigger: 'debounce',
   },
   {
+    type: 'companion.drawing',
+    description: { zh: '桌宠私聊请求的画作或自拍已完成，或生成失败。', en: 'A desktop drawing or selfie request finished.' },
+    trigger: 'flush',
+  },
+  {
     type: 'companion.idle',
     description: {
       zh: '鱼鱼因日程、心情或空闲有了做事的机会，自行选择看哪条视频、写手记、发动态或什么都不做。',

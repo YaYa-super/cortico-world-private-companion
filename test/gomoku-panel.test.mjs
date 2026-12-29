@@ -103,7 +103,7 @@ test('棋室里的五子棋可实战，邀请、代下、聊天、胜线与重�
   await click('发送');
   assert.equal(room.snapshot().chat.at(-1).text, 'hi');
   await fits(1060);
-  await click('悔棋');
+  await click('申请悔棋');
   assert.deepEqual(room.snapshot().moves, [{ by: 'computer', at: 'H8' }]);
   assert.doesNotMatch(await page.$eval('.cc-speech', el => el.textContent), /到你了/);
   await click('退出棋局');
@@ -122,7 +122,7 @@ test('棋室里的五子棋可实战，邀请、代下、聊天、胜线与重�
   }
   assert.equal(await page.$$eval('.gm-win', cells => cells.length), 5);
   assert.match(await text(), /你赢/);
-  await click('悔棋');
+  await click('申请悔棋');
   assert.equal(await page.$('.gm-win'), null);
   assert.equal(room.snapshot().moves.length, 8);
   await click('困难模式');

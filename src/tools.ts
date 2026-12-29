@@ -13,6 +13,8 @@ const obj = (properties: Record<string, unknown>, required: string[]): Record<st
   required,
 });
 
+const undoUsage = '仅在本手明确允许时，先回顾自己上一手，自行决定是否用 request_undo 申请悔棋。轮到玩家时也可在棋室聊天里申请。必填 gameId、ply、text。提交即停，等待玩家决定，不代替玩家同意。';
+
 export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'companion_call',
@@ -30,30 +32,30 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'companion_gomoku',
-    description: '私人棋室的五子棋。invite 邀请，get 看棋盘和聊天，move 落一子，chat 聊一句。以返回的局面和胜负为准。',
+    description: '私人棋室的五子棋。invite 邀请，get 看棋盘和聊天，move 落一子，chat 聊一句。以返回的局面和胜负为准。'+undoUsage,
     parameters: obj({
-      action: { type: 'string', enum: ['invite','get','move','chat'] },
-      gameId: { type: 'string', description: 'move/chat 必填当前棋局编号' },
-      ply: { type: 'integer', minimum: 0, maximum: 224, description: 'move 必填当前已落子总数' },
+      action: { type: 'string', enum: ['invite','get','move','chat','request_undo'] },
+      gameId: { type: 'string', description: 'move/chat/request_undo 必填当前棋局编号' },
+      ply: { type: 'integer', minimum: 0, maximum: 224, description: 'move/request_undo 必填当前已落子总数' },
       at: { type: 'string', description: 'move 必填空位 A1 至 O15，中心 H8' },
-      text: { type: 'string', description: 'chat 必填，邀请或落子也可带一句话' },
+      text: { type: 'string', description: 'chat 必填，邀请或落子可附短句。request_undo 必填一句想悔棋的理由，最多 80 字' },
     }, ['action']),
     tags: ['write'],
-    usage: '私聊可邀请用户去「棋室」下五子棋，等对方开局。轮到你就按当前盘面直接 move 一子，可附 text。成功即停，不另发消息。',
+    usage: '私聊可邀请用户去「棋室」下五子棋，等对方开局。轮到你且决定走棋时，按当前盘面 move 一子，可附 text。成功即停，不另发消息。',
   },
   {
     name: 'companion_chess',
-    description: '私人国际象棋和中国象棋。invite 邀请，get 读取当前棋盘、己方、手数和合法着，move 走棋，chat 对局内聊天。只按当前局面走，切勿凭历史猜测。',
+    description: '私人国际象棋和中国象棋。invite 邀请，get 读取当前棋盘、己方、手数和合法着，move 走棋，chat 对局内聊天。只按当前局面走，切勿凭历史猜测。'+undoUsage,
     parameters: obj({
-      action: { type: 'string', enum: ['invite','get','move','chat'] },
+      action: { type: 'string', enum: ['invite','get','move','chat','request_undo'] },
       kind: { type: 'string', enum: ['chess','xiangqi'], description: '邀请或查询时选 chess 国际象棋或 xiangqi 中国象棋。两种棋各保留一盘。' },
-      gameId: { type: 'string', description: 'move/chat 照抄本局编号，悔棋后编号会变' },
-      ply: { type: 'integer', minimum: 0, description: 'move 时照抄已走的总手数' },
+      gameId: { type: 'string', description: 'move/chat/request_undo 照抄本局编号，悔棋后编号会变' },
+      ply: { type: 'integer', minimum: 0, description: 'move/request_undo 必填当前已走的总手数' },
       at: { type: 'string', description: 'move 选本回合合法着的坐标如 e2e4、a7a8q、b2e2，也可用本回合编号如 #1' },
-      text: { type: 'string', description: 'chat 必填，邀请或落子时可附短句' },
+      text: { type: 'string', description: 'chat 必填，邀请或落子可附短句。request_undo 必填一句想悔棋的理由，最多 80 字' },
     }, ['action']),
     tags: ['write'],
-    usage: '轮到你就从本手合法着中直接 move 一手，照抄 gameId 和 ply，at 可填 #1 等编号，附言用 text。仅局面过期或不全时先 get，成功即停，不另发消息。',
+    usage: '轮到你且决定走棋时，从本手合法着中 move 一手，照抄 gameId 和 ply，at 可填 #1 等编号，附言用 text。仅局面过期或不全时先 get，成功即停，不另发消息。',
   },
   {
     name: 'companion_idle_decide',
@@ -70,6 +72,15 @@ export const TOOL_SPECS: ToolSpec[] = [
       reason: { type: 'string', description: '自己此刻为什么想这样做' },
       text: { type: 'string', description: '生活手记或空间说说的正文' },
     }, ['opportunity', 'action']),
+    tags: ['write'],
+  },
+  {
+    name: 'companion_draw',
+    description: '仅当桌宠用户或主人 QQ 私聊本轮明确要你画图、生图或发一张新自拍时调用。后台生成一张，QQ 会自动回原私聊，无需 qq_send。桌宠请求完成后收到 companion.drawing，再用 pet_say 的 images 把附件显示在桌宠对话页。不要轮询、重试或转发到其他渠道。',
+    parameters: obj({
+      kind: {type:'string', enum:['drawing','selfie'], description:'普通绘画用 drawing，画你自己或要自拍用 selfie（自动带角色参考图）'},
+      prompt: {type:'string', maxLength:1200, description:'只写画面、构图和风格，自拍限 160 字。不要包含聊天记录、身份信息、链接、文件路径或命令。'},
+    }, ['kind','prompt']),
     tags: ['write'],
   },
   {
@@ -832,10 +843,11 @@ export const TOOL_SPECS: ToolSpec[] = [
 export const TOOL_SUMMARIES: Record<string, string> = {
   companion_idle_decide: '为这次空闲选择一项活动，也可以跳过。',
   companion_work: '在空闲时独立创作、翻阅作品或考虑分享。',
+  companion_draw: '应桌宠或主人 QQ 私聊请求在后台画一张图或生成角色自拍。',
   companion_selfie: '按意愿生成、留存或预约私发一张角色自拍。',
   companion_call: '在私人通话面板邀请、接听、回复或挂断。',
-  companion_gomoku: '邀请、查看棋盘、对弈或在棋局内聊天。',
-  companion_chess: '邀请下国际象棋或中国象棋，读盘、走棋或在棋局内聊天。',
+  companion_gomoku: '邀请、查看棋盘、对弈、申请悔棋或在棋局内聊天。',
+  companion_chess: '邀请下国际象棋或中国象棋，读盘、走棋、申请悔棋或在棋局内聊天。',
   companion_state: '查看/修改角色自己的精力、心情、在做什么。',
   companion_agenda: '查看/安排今天的节目单。',
   companion_profile: '读写关系卡：称呼、关系、生日、偏好。',

@@ -134,7 +134,7 @@ export class SelfieAlbum {
 
   private options() {
     const cfg = this.ctx.cfg;
-    return { baseUrl:cfg.selfieBaseUrl || '', model:cfg.selfieModel || '', apiKey:this.key(),
+    return { codex:!!cfg.codexImageEnabled, baseUrl:cfg.selfieBaseUrl || '', model:cfg.selfieModel || '', apiKey:cfg.codexImageEnabled ? '' : this.key(),
       referencePath:cfg.selfieReferencePath || '', outfit:cfg.selfieOutfit || '' };
   }
 

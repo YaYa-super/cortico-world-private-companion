@@ -16,7 +16,7 @@ const sections = [
   { id: 'quick', name: '常用', color: '#52866d', keys: 'idleActivitiesEnabled proactiveEnabled biliSelfWatchEnabled idleQzoneEnabled qqChannelEnabled biliChannelEnabled' },
   { id: 'life', name: '生活与联系', color: '#b28245', keys: 'displayName idleActivitiesEnabled proactiveEnabled proactiveDailyCap quietStart quietEnd', more: 'idleWritingEnabled styleNote agendaEnabled sleepStart sleepEnd energyDecayPerHour proactiveDecision proactiveClinginess idleGateMin weatherEnabled weatherCity holidayEnabled' },
   { id: 'memory', name: '记忆', color: '#8c789c', keys: 'memoryEnabled memoryCapture memoryRetentionDays journalInPrompt', more: 'memoryNotesInPrompt userModelInPrompt workingMemoryInPrompt emotionEchoEnabled musingEnabled musingIdleHours musingDailyCap mergeEnabled mergeSimilarity mindLogLevel gitmemWorkspace gitmemReadThrough' },
-  { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq selfieEnabled selfieShareEnabled', more: 'selfieBaseUrl selfieModel selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled' },
+  { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq codexImageEnabled selfieEnabled selfieShareEnabled', more: 'selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled selfieBaseUrl selfieModel' },
   { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
   { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice' },
   { id: 'media', name: '感知与联网', color: '#6d9389', keys: 'screenEnabled webSearchEnabled preferLocalMediaVision mediaAutoCaptionEnabled', more: 'screenProbeAfterMinutes screenProbeSalience screenProbeIdleLimitSeconds webSearchModel webSearchMaxSearches webSearchMaxTokens mediaCaptionBaseUrl mediaCaptionModel mediaCaptionCommand' },
@@ -149,7 +149,7 @@ export default { panels: { settings: { async mount(ctx) {
     const change = () => {
       const v = input.type === 'checkbox' ? input.checked : input.type === 'number' && input.value !== '' ? input.valueAsNumber : input.value;
       if (Object.is(v, field.value)) draft.delete(key); else draft.set(key, v);
-      if (key === 'selfieBaseUrl') syncSelfieKey?.(false);
+      if (key === 'selfieBaseUrl' || key === 'codexImageEnabled') syncSelfieKey?.(false);
       const error = validate(field, v);
       input.setAttribute('aria-invalid', String(Boolean(error)));
       status(error ? name + ' · ' + error : undefined, Boolean(error));
@@ -190,6 +190,13 @@ export default { panels: { settings: { async mount(ctx) {
     let revision = 0, configured = false, loading = false, message = '';
     const baseUrl = () => fields.get('selfieBaseUrl').value || '';
     function draw() {
+      const codex = draft.get('codexImageEnabled') ?? fields.get('codexImageEnabled')?.value;
+      if (codex) {
+        input.value = '';
+        input.disabled = submit.disabled = clear.disabled = true;
+        hint.textContent = '使用本机 Codex 登录，以下密钥与接口配置暂不使用。';
+        return;
+      }
       const changed = draft.has('selfieBaseUrl');
       if (changed) input.value = '';
       hint.textContent = changed ? '请先保存新地址，再为此地址重新设置密钥。'

@@ -2,9 +2,30 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { LLMProviderEntry, ModelSpec, WorldHost } from 'cortico/core/types.ts';
 
-import type { Request } from 'cortico/protocol/open-responses/index.ts';
+import type { Request, Response } from 'cortico/protocol/open-responses/index.ts';
 
 type Tiers = readonly {thinking:boolean;effort?:string}[];
+
+// 仅保留宿主给出的标准终止原因，不能把模型正文或提供方错误体带进日志。
+export class RoomResponseError extends Error {
+  readonly reason:string;
+  constructor(response:Pick<Response,'status'|'incomplete_details'>) {
+    super('模型回复未完成');
+    const detail=response.incomplete_details?.reason;
+    this.reason=detail==='max_output_tokens'?'模型回复截断（达到输出上限）'
+      : detail==='content_filter'?'模型回复被过滤'
+      : response.status==='incomplete'?'模型回复不完整':'模型请求失败';
+  }
+}
+
+// 只发活动信号，不缓存或转发模型返回的内容。宿主已将 reasoning_text 规范为 reasoning。
+export function roomActivity(signal:AbortSignal,onProgress?:()=>void) {
+  return (event:{type:string;delta?:string})=>{
+    if (!onProgress || signal.aborted || !event.delta) return;
+    if (event.type==='response.output_text.delta' || event.type==='response.reasoning.delta' ||
+        event.type==='response.reasoning_summary_text.delta') onProgress();
+  };
+}
 
 /** 互动房间使用独立请求，鉴权、模型校验、用量和费用通过宿主连接器处理。
  * 只在内存里拷贝本轮的 spec，不改主会话的配置、上下文或工具。 */
@@ -37,13 +58,13 @@ export async function openRoomModel<T extends ModelSpec>(
   return {
     spec,
     close(){ void registry.stopAll().catch(()=>{}); },
-    async respond(request:Request, signal:AbortSignal, label:string, withImage=false){
+    async respond(request:Request, signal:AbortSignal, label:string, withImage=false, onProgress?:()=>void){
       signal.throwIfAborted();
       checkCurrent();
       if (withImage && (!host.modelFacts.accepts('image/jpeg')
           || !(provider.accepts?.(local,spec,'image/jpeg') ?? local.multimodal===true))) throw new Error('无法接收画面');
       // Responses 从请求读取预算和强度，原生适配器还会读取 nativeSpec。
-      const result=await registry.bind(name).respond(request,{signal,nativeSpec:spec,onEvent:()=>{}});
+      const result=await registry.bind(name).respond(request,{signal,nativeSpec:spec,onEvent:roomActivity(signal,onProgress)});
       const {response}=result;
       const usage=response.usage;
       if (usage) {
@@ -57,7 +78,7 @@ export async function openRoomModel<T extends ModelSpec>(
       }
       signal.throwIfAborted();
       checkCurrent();
-      if (response.status!=='completed') throw new Error('模型回复未完成');
+      if (response.status!=='completed') throw new RoomResponseError(response);
       return response.output.flatMap(item=>item.type==='message'
         ? item.content.flatMap(part=>part.type==='output_text'?[part.text]:[]) : []).join('');
     },

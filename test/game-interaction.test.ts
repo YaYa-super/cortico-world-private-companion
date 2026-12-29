@@ -32,6 +32,14 @@ function setup(t: TestContext, kind: GameKind) {
 const quiet = { active: false };
 const human = { active: true };
 
+test('角色先手后玩家同意角色撤回开局一手，也算真人互动', t => {
+  const { ui, bot, snapshot } = setup(t, 'gomoku');
+  ui('start', { first: 'assistant' });
+  assert.deepEqual(bot('move', { at: 'G4' }), quiet);
+  assert.equal(snapshot().canUndo, false);
+  assert.deepEqual(ui('undo', { by:'assistant' }), human);
+});
+
 test('五子棋邀请、开局、手动落子和悔棋分别判断，读盘和重复检查不算真人', t => {
   const { ui, bot, snapshot } = setup(t, 'gomoku');
   assert.deepEqual(bot('invite', { text: '下盘棋？' }), quiet);

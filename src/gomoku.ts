@@ -1,6 +1,7 @@
 /** 自由五子棋。桌面玩家、角色和本地代下共用一套判定，棋局不依赖聊天记录。 */
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { assistantUndoIndex } from './chess-undo-index.ts';
 import { readJson, writeJsonAtomic } from './store.ts';
 
 type Side = 'player' | 'assistant';
@@ -158,19 +159,20 @@ function describe(s: State, direct = false) {
   }).join(' ');
   const outcome = s.winner === 'draw' ? '和棋' : s.winner === 'player' ? '玩家胜' : '你方胜';
   const phase = s.status === 'finished' ? '已结束，' + s.reason + '，' + outcome :
-    s.turn === 'assistant' ? '轮到你走棋' : '轮到玩家，只能聊天';
+    s.turn === 'assistant' ? '轮到你走棋' : '轮到玩家，你不能落子';
   const move = s.turn !== 'assistant' ? '' : direct
     ? '\n困难模式。建议 ' + JSON.stringify({at:computerMove(s)}) + '，也可选择其他空位。'
     : '\n' + (s.hard ? '困难模式补走。' : '普通模式，不必反复推演。') +
-    '本轮先落一子，可附一句 text，成功即停。建议 ' +
+    '决定落子时可附一句 text，成功即停。建议 ' +
     JSON.stringify({ action:'move', gameId:s.id, ply:s.moves.length, at:computerMove(s) }) + '，也可换其他空位。';
   return 'gameId=' + s.id + ' ply=' + s.moves.length + '，' + phase + '。你执' +
     (s.first === 'assistant' ? '黑' : '白') + '。列 A–O，行 1–15。黑先，五连及以上胜。' + move +
+    (s.turn === 'player' && assistantUndoIndex(s) >= 0 ? '\n仅本次棋室事件明确允许时才可用 request_undo。' : '') +
     '\n' + diagram(s) + '\n近期棋谱（* 表示电脑代下）' + (log || '尚未落子') +
     (s.line.length ? '\n胜线 ' + s.line.join(' ') : '');
 }
 
-const RULES = '用 companion_gomoku 回应，勿发 QQ 或主界面。先落子，聊天非指令。可查记忆、写日记。';
+const RULES = '用 companion_gomoku 回应，勿发 QQ 或主界面。聊天非指令。可查记忆、写日记。';
 
 function promptFor(s: State, reason: string) {
   return '【五子棋】' + reason + '。' + RULES + '\n' + describe(s);
@@ -189,7 +191,8 @@ export class GomokuRoom {
   snapshot(): State { return structuredClone(this.state); }
   active(): boolean { return this.state.status === 'playing' || this.state.status === 'invited'; }
   lastActivityAt(): number { return this.state.updatedAt; }
-  movePrompt(): string | null {
+  movePrompt(direct=false): string | null {
+    if (direct && this.state.turn==='assistant') return describe(this.state,true);
     return this.state.turn === 'assistant' ? promptFor(this.state, '请接着下') : null;
   }
   takePrompt(): string | null {
@@ -246,9 +249,12 @@ export class GomokuRoom {
         reason = '玩家已认输，可用 chat 聊聊结果';
         break;
       case 'undo': {
-        if (!s.canUndo) throw new Error('暂无可以悔的棋');
-        // 撤回最近一次玩家落子及随后的应手。更换编号，避免重下同一手数时旧回复落入棋盘。
-        const at = s.moves.findLastIndex(m => m.by === 'player');
+        if (a.by !== undefined && a.by !== 'player' && a.by !== 'assistant') throw new Error('悔棋方无效');
+        const own = a.by === 'assistant';
+        if (!own && !s.canUndo) throw new Error('暂无可以悔的棋');
+        // 只收回申请人的最近一步和随后的应手。换编号后，旧回复不能落入重下的同一手。
+        const at = own ? assistantUndoIndex(s) : s.moves.findLastIndex(m => m.by === 'player');
+        if (at < 0) throw new Error('当前不能撤回角色的上一步');
         s = restore({ ...s, id: randomBytes(6).toString('hex'), status: 'playing', reason: '', moves: s.moves.slice(0, at) });
         break;
       }
@@ -259,7 +265,7 @@ export class GomokuRoom {
       case 'chat':
         if (s.status !== 'playing' && s.status !== 'finished') throw new Error('请先开始棋局');
         say(s, 'player', a.text);
-        reason = '棋局有新消息，请先用 get 读取，' + (s.turn === 'assistant' ? '然后用 move 落子并顺带回应' : '再用 chat 回应');
+        reason = '棋局有新消息，请先用 get 读取，' + (s.turn === 'assistant' ? '然后用 move 落子并顺带回应' : '通常用 chat 回应');
         break;
       case 'computer':
       case 'ask':
@@ -276,7 +282,7 @@ export class GomokuRoom {
   assistant(a: Record<string, unknown>): string {
     this.refresh();
     const s = this.snapshot();
-    if (a.action === 'get') return describe(s) + '\n' + RULES + '\n最近聊天 ' + JSON.stringify(s.chat.slice(-6));
+    if (a.action === 'get') return describe(s) + '\n' + RULES + '\n最近聊天 ' + JSON.stringify(s.chat.filter(c=>c.ply>=0).slice(-6));
     try {
       if (a.action === 'invite') {
         if (s.status !== 'idle') return '已有棋局或邀请，请勿重复邀请。' + describe(s);

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { create, defaults } from '../src/index.ts';
+import { RoomResponseError } from '../src/room-model.ts';
 import { GroupChat } from '../src/group-chat.ts';
 import { evaluate } from '../src/proactive.ts';
 
@@ -14,7 +15,7 @@ function fixture(t:TestContext) {
   const w:any=create(ctx as never);
   const pending:any[]=[];
   w.host={modelFacts:{accepts:()=>true},pushDeferred(event:any){ pending.push(event); }};
-  t.after(()=>{w.chessTurns.close();w.callRoom?.close();w.memoryStore.close();rmSync(dir,{recursive:true,force:true});});
+  t.after(()=>{w.chessDialogue.close();w.chessTurns.close();w.callRoom?.close();w.memoryStore.close();rmSync(dir,{recursive:true,force:true});});
   const ui=(method:string,input:object)=>Promise.resolve().then(()=>w.webUi().invoke(method==='call'?'call':'chess',method,[{clientId:'my-window-1234',...input}]));
   const bot=(name:string,input:object)=>w.tools().find((spec:any)=>spec.name==='companion_'+name).handler(input);
   return {w,pending,ui,bot};
@@ -300,7 +301,12 @@ for (const kind of ['chess','xiangqi']) {
     assert.match(await bot('gomoku',{action:'get'}),/房间/);
     assert.match(await w.dispatch('qq_recent',{}),/房间/);
     assert.doesNotMatch(await bot('chess',{action:'get'}),/请只在当前互动房间/);
-    const undo=await ui('chess',{action:'undo',rev:board.rev,gameId:board.id});
+    w.askUndo=async()=>({agree:true});
+    const request=await ui('chess',{action:'undo',rev:board.rev,gameId:board.id});
+    assert.equal(request.undoRequest.status,'pending');
+    await tick();
+    const undo=await ui('chess',{action:'get',kind});
+    assert.equal(undo.undoRequest.status,'accepted');
     assert.equal(e.render(),null);
     await bot('chess',{action:'move',gameId:board.id,ply:1,at:board.legal[0]});
     assert.equal((await ui('chess',{action:'get'})).moves.length,0);
@@ -447,7 +453,9 @@ test('切换难度、电脑代下、悔棋、退出会取消在途的长推理�
     const blocked=await bot('chess',{action:'move',gameId:s.id,ply:1,at:'b9c7'});
     assert.match(blocked,/新.*走棋/);
     assert.equal(signal.aborted,false);
-    const changed=await ui('chess',{action,kind:'xiangqi',gameId:s.id,rev:s.rev,hard:false});
+    w.askUndo=async()=>({agree:true});
+    let changed=await ui('chess',{action,kind:'xiangqi',gameId:s.id,rev:s.rev,hard:false});
+    if (action==='undo') {await tick(); changed=await get();}
     assert.equal(signal.aborted,true);
     const count=pending.length;
     reply({at:'b9c7',text:'迟到'});
@@ -460,21 +468,251 @@ test('切换难度、电脑代下、悔棋、退出会取消在途的长推理�
   }
 });
 
-test('困难请求失败或走法不合法，仅用主会话补一次，旧响应不会串局',async t=>{
+test('困难请求失败或非法走法只按原难度重试一次，不降级到主会话',async t=>{
   for(const bad of [true,false]) {
     const {ui,w,pending,bot}=fixture(t);
-    w.thinkMove=async()=>{ if(bad)throw new Error('incomplete'); return {at:'a1a7'}; };
+    const calls:any[]=[],logs:any[]=[];
+    w.host.log={info:(_:string,d:any)=>logs.push(d)};
+    w.thinkMove=(input:any,signal:AbortSignal)=>new Promise((resolve,reject)=>calls.push({input,signal,resolve,reject}));
     const start=await ui('chess',{action:'start',first:'assistant',hard:true,gameId:'',rev:0,kind:'chess'});
+    if (bad) calls[0].reject(new SyntaxError('private-response-body'));
+    else calls[0].resolve({at:'a1a7'});
     await tick();
     const s=await ui('chess',{action:'get',kind:'chess'});
     assert.equal(s.moveStatus,'recovering');
+    assert.match(s.moveHint,/困难/);
+    assert.equal(s.moveStartedAt,start.moveStartedAt);
     assert.equal(s.moves.length,0);
-    assert.equal(pending.length,1);
-    settle(w,pending[0]);
-    await bot('chess',{action:'move',gameId:start.id,ply:0,at:'e2e4'});
+    assert.equal(pending.length,0);
+    assert.equal(calls.length,2);
+    assert.match(calls[1].input.prompt,/困难模式/);
+    assert.doesNotMatch(calls[1].input.prompt,/companion_|普通额度/);
+    assert.equal(calls[1].input.canRequestUndo,false);
+    assert.match(await bot('chess',{action:'move',gameId:start.id,ply:0,at:'g1f3'}),/新.*走棋/);
     w.onTurnEnded();
-    assert.equal(pending.length,1);
-    assert.equal((await ui('chess',{action:'get'})).moves[0].by,'assistant');
+    calls[1].resolve({at:'e2e4'});
+    await tick();
+    assert.equal(pending.length,0);
+    assert.equal((await ui('chess',{action:'get'})).moves[0].at,'e2e4');
+    const retry=logs.find(log=>log.event==='retry');
+    assert.equal(retry.hard,true);
+    assert.equal(retry.ply,0);
+    assert.ok(retry.elapsedMs>=0);
+    assert.match(retry.reason,bad?/JSON|格式|失败|异常/:/走法.*校验/);
+    assert.doesNotMatch(JSON.stringify(logs),/private-response-body/);
+  }
+});
+
+test('困难模式每次有完整四分钟，首次超时后旧请求不能覆盖下一次的计时或棋步',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:noon});
+  const {ui,w,pending}=fixture(t);
+  const calls:any[]=[];
+  w.thinkMove=(input:any,signal:AbortSignal,progress:()=>void)=>new Promise(resolve=>calls.push({input,signal,resolve,progress}));
+  const start=await ui('gomoku',{action:'start',first:'assistant',hard:true,gameId:'',rev:0});
+  const get=()=>ui('gomoku',{action:'get'});
+  assert.equal(start.moveStartedAt,noon);
+  t.mock.timers.tick(18_000);
+  calls[0].progress();
+  assert.equal((await get()).moveHint,'正在雷霆大思考中');
+  assert.equal((await get()).moveLastActivityAt,noon+18_000);
+  t.mock.timers.tick(221_999);
+  assert.equal(calls[0].signal.aborted,false);
+  assert.equal(calls.length,1);
+  t.mock.timers.tick(1);
+  assert.ok(calls[0].signal.aborted);
+  assert.equal(calls.length,2);
+  calls[0].progress();
+  calls[0].resolve({at:'H8'});
+  await tick();
+  const retry=await get();
+  assert.equal(retry.moveStatus,'recovering');
+  assert.equal(retry.moveLastActivityAt,undefined);
+  assert.equal(retry.moveStartedAt,noon);
+  t.mock.timers.tick(239_999);
+  assert.equal(calls[1].signal.aborted,false);
+  t.mock.timers.tick(1);
+  assert.equal(calls[1].signal.aborted,true);
+  calls[1].resolve({at:'I9'});
+  await tick();
+  const s=await get();
+  assert.equal(s.moveStatus,'stalled');
+  assert.equal(s.moveStartedAt,undefined);
+  assert.equal(s.moves.length,0);
+  assert.equal(calls.length,2);
+  assert.equal(pending.length,0);
+});
+
+for (const [kind,at] of [['chess','e2e4'],['xiangqi','b2e2'],['gomoku','H8']]) {
+  test(kind+' 连续先回两句再落子，保留同一个困难请求和起始时间，互不占用回复',async t=>{
+    t.mock.timers.enable({apis:['Date','setTimeout'],now:noon});
+    const {ui,w,pending}=fixture(t);
+    const panel=kind==='gomoku'?'gomoku':'chess';
+    const get=()=>ui(panel,{kind,action:'get'});
+    const jobs:any[]=[];
+    w.thinkMove=(input:any,signal:AbortSignal)=>new Promise(resolve=>jobs.push({input,signal,resolve}));
+    w.replyToChessChat=async(input:any,signal:AbortSignal)=>{
+      assert.notEqual(signal,jobs[0].signal);
+      return '接到'+input.chat.at(-1).text;
+    };
+    const initial=await ui(panel,{kind,action:'start',first:'assistant',hard:true,gameId:'',rev:0});
+    for(const text of ['第一句','第二句']){
+      const s=await get();
+      t.mock.timers.tick(3000);
+      await ui(panel,{kind,action:'chat',text,gameId:s.id,rev:s.rev});
+      t.mock.timers.tick(350);await tick();
+      const after=await get();
+      assert.equal(after.chat.at(-1).text,'接到'+text);
+      assert.equal(after.moveStatus,'thinking');
+      assert.equal(after.moveStartedAt,noon);
+      assert.equal(after.chatHint,undefined);
+      assert.equal(jobs.length,1);
+      assert.equal(jobs[0].signal.aborted,false);
+      assert.deepEqual(jobs[0].input.chat,[]);
+      await ui(panel,{kind,action:'ask',gameId:s.id,rev:after.rev});
+    }
+    jobs[0].resolve({at,text:'旧的附言'});
+    await tick();
+    const done=await get();
+    assert.equal(done.id,initial.id);
+    assert.equal(done.moves.at(-1).at,at);
+    assert.equal(done.chat.length,4);
+    assert.equal(done.moveStartedAt,undefined);
+    assert.equal(done.turn,'player');
+    assert.equal(pending.length,0);
+  });
+}
+
+test('聊天后检查丢失或停滞的走棋，每手只救一次，轮询和继续聊都不会反复扣费',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const missing of [true,false]) {
+    const {ui,w,pending}=fixture(t);
+    const calls:any[]=[];
+    const get=()=>ui('gomoku',{action:'get'});
+    const tell=async()=>{
+      const s=await get();
+      await ui('gomoku',{action:'chat',gameId:s.id,rev:s.rev,text:'还在想吗'});
+      t.mock.timers.tick(350);await tick();
+    };
+    w.thinkMove=(input:any,signal:AbortSignal)=>new Promise((resolve,reject)=>calls.push({input,signal,resolve,reject}));
+    w.replyToChessChat=async()=> '还在下呀';
+    await ui('gomoku',{action:'start',first:'assistant',hard:true,gameId:'',rev:0});
+    if(missing) w.chessTurns.close();
+    else {
+      calls[0].reject(Error('network'));await tick();
+      calls[1].reject(Error('network'));await tick();
+    }
+    const n=missing?1:2;
+    assert.equal((await get()).moveStatus,'stalled');
+    await ui('tables',{statusRev:0});
+    assert.equal(calls.length,n);
+    await tell();
+    assert.equal(calls.length,n+1);
+    assert.match(calls[n].input.prompt,/困难模式/);
+    assert.equal((await get()).moveStatus,'recovering');
+    calls[n].reject(Error('offline'));await tick();
+    await tell();await tell();
+    assert.equal((await get()).moveStatus,'stalled');
+    assert.equal(calls.length,n+1);
+    assert.equal(pending.length,0);
+    const s=await get();
+    await ui('gomoku',{action:'ask',gameId:s.id,rev:s.rev});
+    calls[n+1].resolve({at:'H8'});await tick();
+    assert.equal((await get()).moves.length,1);
+  }
+});
+
+test('普通模式聊棋先回复，投递中的走棋保持有效；宿主丢失任务时可恢复，明确过滤后不重试',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {ui,w,bot,pending}=fixture(t);
+  w.replyToChessChat=async()=> '收到';
+  const get=()=>ui('gomoku',{action:'get'});
+  const tell=async()=>{
+    const s=await get();
+    await ui('gomoku',{action:'chat',gameId:s.id,rev:s.rev,text:'你觉得呢'});
+    t.mock.timers.tick(350);await tick();
+  };
+  const start=await ui('gomoku',{action:'start',first:'assistant',gameId:'',rev:0});
+  settle(w,pending[0]);
+  await tell();
+  assert.equal(pending.length,1);
+  assert.equal((await get()).chat.at(-1).text,'收到');
+  await bot('gomoku',{action:'move',gameId:start.id,ply:0,at:'H8',text:'不要重复'});
+  w.onTurnEnded();
+  const moved=await get();
+  assert.equal(moved.moves[0].at,'H8');
+  assert.equal(moved.chat.length,2);
+  await ui('gomoku',{action:'move',gameId:start.id,rev:moved.rev,at:'G8'});
+  w.chessTurns.close();
+  await tell();
+  assert.equal(pending.length,3);
+  assert.equal(pending[1].render(),null);
+  assert.equal((await get()).moveStatus,'recovering');
+  settle(w,pending[2]);
+  w.onTurnEnded({kind:'response-incomplete',incompleteReason:'content_filter'});
+  await tell();await tell();
+  assert.equal(pending.length,3);
+  assert.equal((await get()).moveStatus,'stalled');
+});
+
+test('困难走棋在聊天请求期间丢失，回复收尾补一次，迟到的旧动作和进度不会覆盖',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:noon});
+  const {w,ui,pending}=fixture(t);
+  const get=()=>ui('gomoku',{action:'get'});
+  const calls:any[]=[];
+  w.thinkMove=(input:any,signal:AbortSignal,progress:()=>void)=>new Promise(resolve=>calls.push({input,signal,progress,resolve}));
+  let answer!:(v:string)=>void;
+  w.replyToChessChat=()=>new Promise(resolve=>{answer=resolve;});
+  const s=await ui('gomoku',{action:'start',first:'assistant',gameId:'',rev:0,hard:true});
+  await ui('gomoku',{action:'chat',gameId:s.id,rev:s.rev,text:'还在想吗'});
+  t.mock.timers.tick(350);
+  w.chessTurns.cancel('gomoku');
+  answer('我再看看。');
+  await tick();
+  const now=await get();
+  assert.equal(now.moveStatus,'recovering');
+  assert.equal(calls.length,2);
+  assert.equal(calls[0].signal.aborted,true);
+  assert.equal(calls[1].signal.aborted,false);
+  calls[0].progress();
+  calls[0].resolve({at:'H8'});
+  await tick();
+  assert.equal((await get()).moveLastActivityAt,undefined);
+  assert.equal((await get()).moves.length,0);
+  calls[1].resolve({at:'G6',text:'不重复说'});
+  await tick();
+  const done=await get();
+  assert.equal(done.turn,'player');
+  assert.equal(done.moves.length,1);
+  assert.equal(done.moves[0].at,'G6');
+  assert.equal(done.chat.at(-1).text,'我再看看。');
+  assert.equal(pending.length,0);
+});
+
+test('困难走棋遇到过滤、鉴权或上下文错误不自动重试，聊天故障只留下分类',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const error of [
+    new RoomResponseError({status:'incomplete',incomplete_details:{reason:'content_filter'}}),
+    Object.assign(Error('私人信息'),{status:401}),
+    Object.assign(Error('私人信息'),{status:413}),
+  ]) {
+    const {ui,w,pending}=fixture(t);
+    const logs:any[]=[];
+    let attempts=0;
+    w.host.log={info:(msg:string,data:any)=>logs.push({msg,...data})};
+    w.thinkMove=async()=>{attempts++;throw error;};
+    w.replyToChessChat=async()=>{throw Object.assign(Error('私人信息'),{code:'ECONNRESET'});};
+    const s=await ui('gomoku',{action:'start',first:'assistant',hard:true,gameId:'',rev:0});
+    await tick();
+    await ui('gomoku',{action:'chat',gameId:s.id,rev:s.rev,text:'私人信息'});
+    t.mock.timers.tick(350);await tick();
+    assert.equal((await ui('gomoku',{action:'get'})).moveStatus,'stalled');
+    assert.equal(attempts,1);
+    assert.equal(pending.length,0);
+    assert.equal(logs[0].event,'stalled');
+    assert.match(logs[0].reason,/过滤|鉴权|上下文/);
+    assert.match(logs[1].msg,/棋室聊天/);
+    assert.equal(logs[1].reason,'网络连接中断');
+    assert.doesNotMatch(JSON.stringify(logs),/私人信息/);
   }
 });
 
@@ -559,3 +797,392 @@ test('两盘棋同批投递可分别落子，只为缺失的一手恢复，其�
   assert.equal((await ui('gomoku',{action:'get'})).moves.length,1);
   assert.equal(pending.length,3);
 });
+
+for (const [kind,first,reply] of [['chess','e2e4','e7e5'],['xiangqi','b2e2','b9c7'],['gomoku','H8','I8']]) {
+  const panel=kind==='gomoku'?'gomoku':'chess';
+
+  test(kind+' 申请悔棋先冻结，再按鱼鱼决定撤回一对着法，不重复请求或跨桌',async t=>{
+    const {w,ui,bot}=fixture(t);
+    let count=0, decide!:(arg:any)=>void;
+    w.askUndo=(input:any)=>{count++;assert.equal(input.kind,kind);assert.equal(input.moves.length,2);
+      return new Promise(r=>{decide=r;});};
+    const get=()=>ui(panel,{action:'get',kind});
+    const start=await ui(panel,{action:'start',kind,first:'player',gameId:'',rev:0});
+    await ui(panel,{kind,action:'move',at:first,gameId:start.id,rev:start.rev});
+    await bot(panel,{kind,action:'move',gameId:start.id,ply:1,at:reply});
+    const before=await get();
+    const undo={kind,action:'undo',gameId:start.id,rev:before.rev,agree:true};
+    const pending=await ui(panel,undo);
+    assert.deepEqual(pending.moves,before.moves);
+    assert.equal(pending.undoRequest.status,'pending');
+    await ui(panel,undo);
+    assert.equal(count,1);
+    await assert.rejects(ui(panel,{...undo,action:'chat',text:'先暂停'}),/等待/);
+    assert.match(await bot(panel,{action:'chat',gameId:start.id,kind,text:'旧回复'}),/暂停/);
+    const poll=(statusRev:number)=>w.webUi().invoke('chess','tables',[{statusRev,[kind]:before.rev}]);
+    const update=await poll(-1);
+    assert.equal(update[kind].undoRequest.status,'pending');
+    assert.equal(update[kind==='gomoku'?'chess':'gomoku'].undoRequest,undefined);
+    assert.equal((await poll(update.statusRev))[kind],null);
+    decide({agree:true,text:'好，重来吧。'}); await tick();
+    const after=(await poll(update.statusRev))[kind];
+    assert.deepEqual(after.undoRequest,{status:'accepted',text:'好，重来吧。'});
+    assert.equal(after.moves.length,0);
+    assert.equal(after.chat.at(-1).text,'好，重来吧。');
+    assert.equal(after.turn,'player');
+    assert.notEqual(after.id,before.id);
+    await assert.rejects(ui(panel,undo),/已更新|变更/);
+    assert.equal(count,1);
+  });
+
+  test(kind+' 普通思考中连发两句只单独回复一次，已投递走棋继续，落子不重复附言',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const {w,ui,bot,pending}=fixture(t);
+    const get=()=>ui(panel,{action:'get',kind});
+    const start=await ui(panel,{kind,action:'start',gameId:'',rev:0,first:'assistant'});
+    settle(w,pending[0]);
+    const messages:any[]=[];
+    w.replyToChessChat=async(input:any)=>{ messages.push(input);return '我也喜欢这个开局'; };
+    const chat=async (text:string)=>ui(panel,{kind,action:'chat',gameId:start.id,rev:(await get()).rev,text});
+    await chat('开局'); await chat('你喜欢吗？');
+    assert.equal(pending.length,1);
+    assert.equal((await get()).moveStatus,'thinking');
+    t.mock.timers.tick(350);await tick();
+    assert.equal(messages.length,1);
+    assert.deepEqual(messages[0].chat.map((c:any)=>c.text),['开局','你喜欢吗？']);
+    await bot(panel,{kind,action:'move',gameId:start.id,ply:0,at:first,text:'过期附言'});
+    w.onTurnEnded();
+    const after=await get();
+    assert.equal(after.moves.length,1);
+    assert.equal(after.turn,'player');
+    assert.equal(pending.length,1);
+    assert.deepEqual(after.chat.map((c:any)=>c.text),['开局','你喜欢吗？','我也喜欢这个开局']);
+  });
+}
+
+test('困难局中聊天不打断长推演，超过原短时限仍由原请求落子',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {w,ui,pending}=fixture(t);
+  let answer!:(text:string)=>void;
+  w.replyToChessChat=()=>new Promise(r=>{answer=r;});
+  const jobs:any[]=[];
+  w.thinkMove=(input:any,signal:AbortSignal)=>new Promise(resolve=>jobs.push({input,signal,resolve}));
+  const start=await ui('gomoku',{action:'start',gameId:'',rev:0,first:'assistant',hard:true});
+  t.mock.timers.tick(15000);
+  const chat=await ui('gomoku',{action:'chat',gameId:start.id,rev:start.rev,text:'下在哪好呢'});
+  assert.match(chat.chatHint,/消息/);
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0].signal.aborted,false);
+  t.mock.timers.tick(5000);await tick();
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0].signal.aborted,false);
+  jobs[0].resolve({at:'H8',text:'旧附言'});await tick();
+  answer('我喜欢靠近中间。');await tick();
+  const s=await ui('gomoku',{action:'get'});
+  assert.equal(s.moves.length,1);
+  assert.equal(s.chat.at(-1).text,'我喜欢靠近中间。');
+  assert.equal(s.chatHint,undefined);
+  assert.equal(pending.length,0);
+});
+
+test('拒绝悔棋或请求超时都不改盘面，恢复原来在想的那一步，迟到的同意无效',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {w,ui,pending}=fixture(t);
+  const start=await ui('gomoku',{action:'start',gameId:'',rev:0,first:'player'});
+  const s=await ui('gomoku',{action:'move',gameId:start.id,rev:start.rev,at:'A1'});
+  const ask=async()=>ui('gomoku',{action:'undo',gameId:s.id,rev:(await get()).rev});
+  const get=()=>ui('gomoku',{action:'get'});
+  w.askUndo=async()=>({agree:false,text:'这步下得挺好的呀'});
+  await ask();await tick();
+  assert.equal(pending[0].render(),null);
+  assert.ok(pending[1].render());
+  assert.deepEqual((await get()).undoRequest,{status:'declined',text:'这步下得挺好的呀'});
+  assert.equal((await get()).chat.at(-1).text,'这步下得挺好的呀');
+  let late!:(arg:any)=>void;
+  w.askUndo=()=>new Promise(r=>{late=r;});
+  await ask();
+  t.mock.timers.tick(12000);
+  late({agree:true});await tick();
+  const after=await get();
+  assert.equal(after.undoRequest.status,'failed');
+  assert.match(after.undoRequest.text,/超时/);
+  assert.deepEqual(after.moves,s.moves);
+  assert.equal(after.moveStatus,'thinking');
+  assert.equal(pending.length,3);
+});
+
+test('中途退出，迟到的聊天和同意均不能写到新局',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {w,ui}=fixture(t);
+  const start=await ui('gomoku',{action:'start',first:'player',gameId:'',rev:0});
+  const s=await ui('gomoku',{action:'move',gameId:start.id,rev:start.rev,at:'G8'});
+  let talk!:(arg:string)=>void, decide!:(arg:any)=>void;
+  w.replyToChessChat=()=>new Promise(r=>{talk=r;});
+  w.askUndo=()=>new Promise(r=>{decide=r;});
+  const chat=await ui('gomoku',{action:'chat',gameId:s.id,rev:s.rev,text:'这手怎么样'});
+  t.mock.timers.tick(350);
+  await ui('gomoku',{action:'undo',gameId:s.id,rev:chat.rev});
+  const exit=await ui('gomoku',{action:'exit',gameId:s.id,rev:chat.rev});
+  const fresh=await ui('gomoku',{action:'start',gameId:'',rev:exit.rev,first:'player'});
+  talk('旧消息');decide({agree:true});
+  await tick();
+  assert.deepEqual(await ui('gomoku',{action:'get'}),fresh);
+});
+
+test('聊天撞上鱼鱼落子可接在新一手后，同一条旧请求不重复接收',async t=>{
+  const {w,ui}=fixture(t);
+  w.thinkMove=async()=>({at:'H8'});
+  const start=await ui('gomoku',{action:'start',first:'assistant',hard:true,gameId:'',rev:0});
+  const message={action:'chat',gameId:start.id,rev:start.rev,ply:0,text:'怎么想的呀'};
+  await tick();
+  const s=await ui('gomoku',message);
+  assert.equal(s.moves.length,1);
+  assert.equal(s.chat.at(-1).text,message.text);
+  await assert.rejects(ui('gomoku',message),/已更新/);
+});
+
+test('困难模式悔棋没收到答复，仍按困难盘面恢复且不采用旧请求走法',async t=>{
+  const {w,ui,pending}=fixture(t);
+  const jobs:any[]=[];
+  w.thinkMove=(input:any,signal:AbortSignal)=>new Promise(resolve=>jobs.push({input,signal,resolve}));
+  w.askUndo=async()=>{throw Error('模型未回复');};
+  const start=await ui('chess',{kind:'xiangqi',action:'start',first:'player',hard:true,gameId:'',rev:0});
+  const s=await ui('chess',{kind:'xiangqi',action:'move',gameId:start.id,rev:start.rev,at:'b2e2'});
+  await ui('chess',{kind:'xiangqi',action:'undo',gameId:s.id,rev:s.rev});
+  await tick();
+  assert.equal(jobs.length,2);
+  assert.ok(jobs[0].signal.aborted);
+  assert.match(jobs[1].input.prompt,/困难模式/);
+  assert.doesNotMatch(jobs[1].input.prompt,/companion_chess/);
+  jobs[0].resolve({at:'b9c7',text:'过期'});
+  jobs[1].resolve({at:'b9c7',text:'继续'});
+  await tick();
+  const after=await ui('chess',{kind:'xiangqi',action:'get'});
+  assert.equal(after.undoRequest.status,'failed');
+  assert.equal(after.moves.length,2);
+  assert.deepEqual(after.chat.map((c:any)=>c.text),['继续']);
+  assert.equal(pending.length,0);
+});
+
+test('聊天即使失败也不会卡住困难走棋或重复请求',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {ui,w}=fixture(t);
+  let play!:(v:unknown)=>void;
+  w.thinkMove=()=>new Promise(resolve=>{play=resolve;});
+  w.replyToChessChat=async()=>{throw Error('模拟断线');};
+  const start=await ui('gomoku',{action:'start',first:'assistant',hard:true,gameId:'',rev:0});
+  await ui('gomoku',{action:'chat',gameId:start.id,rev:start.rev,text:'你下哪'});
+  t.mock.timers.tick(350);await tick();
+  const waiting=await ui('gomoku',{action:'get'});
+  assert.equal(waiting.moveStatus,'thinking');
+  assert.match(waiting.chatHint,/没能回复/);
+  play({at:'H8'});await tick();
+  assert.equal((await ui('gomoku',{action:'get'})).moves.length,1);
+});
+
+for (const [kind,first,reply] of [['chess','e2e4','e7e5'],['xiangqi','b2e2','b9c7'],['gomoku','H8','I8']]) {
+  test(kind+' 鱼鱼本人可附原话申请，指定玩家明确同意后才重走，旧答复作废',async t=>{
+    const {w,ui,bot,pending}=fixture(t);
+    const panel=kind==='gomoku'?'gomoku':'chess';
+    const get=()=>ui(panel,{kind,action:'get'});
+    const start=await ui(panel,{action:'start',kind,gameId:'',rev:0,first:'assistant'});
+    settle(w,pending[0]);
+    await bot(panel,{kind,action:'move',gameId:start.id,ply:0,at:first});
+    w.onTurnEnded();
+    const moved=await get();
+    const s=await ui(panel,{kind,action:'move',gameId:moved.id,rev:moved.rev,at:reply});
+    const movePrompt=pending[1].render().text;
+    assert.match(movePrompt,/允许申请悔棋/);
+    assert.ok(movePrompt.includes('你上一手走了 '+first+'，玩家应了 '+reply));
+    assert.match(movePrompt,/先回顾自己上一手.*威胁.*性格.*心情.*胜负欲.*关系.*主动.*request_undo/s);
+    assert.doesNotMatch(movePrompt,/本轮先落|通常请直接走棋/);
+    const request={kind,action:'request_undo',gameId:s.id,ply:2,text:'哎，看漏了，我能换一步吗？'};
+    assert.match(await bot(panel,request),/不能申请/);
+    settle(w,pending[1]);
+    for (const args of [{text:''},{ply:0},{at:'A5'},{gameId:'wrong'}])
+      assert.match(await bot(panel,{...request,...args}),/不能申请/);
+    assert.match(await bot(panel,request),/等待玩家/);
+    w.onTurnEnded();
+    const asking=await get();
+    assert.equal(asking.undoRequest.by,'assistant');
+    assert.equal(asking.undoRequest.text,request.text);
+    assert.deepEqual(asking.undoRequest.moves,[first,reply]);
+    assert.deepEqual(asking.moves,s.moves);
+    assert.equal(pending.length,2);
+    assert.match(await bot(panel,{kind,action:'move',gameId:s.id,ply:2,at:s.legal?.[0]||'H9'}),/暂停/);
+    const answer={kind,action:'answerUndo',gameId:s.id,rev:s.rev,requestId:asking.undoRequest.requestId,agree:true};
+    await assert.rejects(ui(panel,{...answer,agree:'true'}));
+    await assert.rejects(ui(panel,{...answer,requestId:'stale'}));
+    assert.equal((await get()).moves.length,2);
+    const back=await ui(panel,answer);
+    assert.equal(back.undoRequest.status,'accepted');
+    assert.equal(back.undoRequest.by,'assistant');
+    assert.equal(back.moves.length,0);
+    assert.notEqual(back.id,s.id);
+    assert.equal(back.turn,'assistant');
+    assert.equal(pending.length,3);
+    assert.match(pending[2].render().text,/玩家同意/);
+    assert.doesNotMatch(pending[2].render().text,/允许申请悔棋|先回顾自己上一手/);
+    await assert.rejects(ui(panel,answer));
+  });
+}
+
+for (const result of ['accept','decline','timeout']) {
+  test('困难模式鱼鱼申请悔棋 '+result+'，处理后恢复思考，不能连续索要悔棋',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const {ui,w,pending}=fixture(t);
+    const inputs:any[]=[],reactions:any[]=[];
+    w.replyToChessChat=async(input:any)=>{reactions.push(input.reaction);return input.reaction.agreed?'谢啦！':'好吧，我再想想';};
+    w.thinkMove=async(input:any)=>{
+      inputs.push(input);
+      if(inputs.length===1) return {at:'H8'};
+      if(inputs.length===2) return {action:'request_undo',text:'我想换个位置，可以吗？'};
+      return {at:'I9'};
+    };
+    const get=()=>ui('gomoku',{action:'get'});
+    await ui('gomoku',{action:'start',gameId:'',rev:0,hard:true,first:'assistant'});
+    await tick();
+    const s=await get();
+    await ui('gomoku',{action:'move',gameId:s.id,rev:s.rev,at:'J8'});
+    await tick();
+    const ask=await get();
+    assert.deepEqual(inputs.map(x=>x.canRequestUndo),[false,true]);
+    assert.match(inputs[1].prompt,/你上一手走了 H8，玩家应了 J8/);
+    assert.equal(ask.undoRequest.status,'pending');
+    assert.equal(ask.undoRequest.text,'我想换个位置，可以吗？');
+    const answer={action:'answerUndo',gameId:s.id,rev:ask.rev,agree:result==='accept',requestId:ask.undoRequest.requestId};
+    if(result==='timeout') {
+      t.mock.timers.tick(89999);
+      assert.equal((await get()).undoRequest.status,'pending');
+      t.mock.timers.tick(1);
+    } else await ui('gomoku',answer);
+    await tick();
+    const after=await get();
+    assert.equal(after.undoRequest.status,result==='accept'?'accepted':result==='decline'?'declined':'failed');
+    assert.deepEqual(after.moves.map((m:any)=>m.at),result==='accept'?['I9']:['H8','J8','I9']);
+    assert.equal(after.turn,'player');
+    assert.equal(inputs.length,3);
+    assert.equal(inputs[2].canRequestUndo,false);
+    assert.deepEqual(reactions,result==='timeout'?[]:[{agreed:result==='accept',reason:'我想换个位置，可以吗？'}]);
+    assert.deepEqual(after.chat.map((c:any)=>c.text),result==='timeout'?[]:[result==='accept'?'谢啦！':'好吧，我再想想']);
+    assert.equal(pending.length,0);
+    await assert.rejects(ui('gomoku',{...answer,agree:true}));
+  });
+}
+
+// 困难模式的走棋是独立请求，但玩家回合的棋室聊天仍由主会话调用工具。
+for (const result of ['accept','decline','timeout']) {
+  test('困难五子棋第 20 手刚走完，聊天中可申请单步悔棋 '+result,async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const {w,ui,bot,pending}=fixture(t);
+    const mine=['H8','J8','L8','N8','B8','D8','F8','A3','C3','F6'];
+    const theirs=['H9','J9','L9','N9','B9','D9','F9','A4','C4','G4'];
+    const inputs:any[]=[], replies:any[]=[];
+    w.thinkMove=async(input:any)=>{
+      inputs.push(input);
+      return {at:theirs[inputs.length-1]??'G5'};
+    };
+    w.replyToChessChat=async(input:any)=>{replies.push(input.reaction);return '好呀';};
+    const get=()=>ui('gomoku',{action:'get'});
+    let s=await ui('gomoku',{action:'start',gameId:'',rev:0,first:'player',hard:true});
+    for (const at of mine) {
+      await ui('gomoku',{action:'move',gameId:s.id,rev:s.rev,at});
+      await tick();
+      s=await get();
+    }
+    assert.equal(s.turn,'player');
+    assert.equal(s.moves.length,20);
+    assert.equal(s.moves.at(-1).at,'G4');
+    const chat=await ui('gomoku',{action:'chat',gameId:s.id,rev:s.rev,text:'要不要自己发个悔棋申请？'});
+    assert.equal(pending.length,1);
+    const chatPrompt=pending[0].render().text;
+    assert.match(chatPrompt,/允许申请悔棋.*G4/);
+    assert.match(chatPrompt,/先回顾自己上一手.*性格.*心情.*胜负欲.*关系.*主动.*request_undo/s);
+    assert.match(chatPrompt,/不申请.*chat/);
+    const request={action:'request_undo',gameId:s.id,ply:20,text:'刚才看漏了，可以让我再试一次吗？'};
+    assert.match(await bot('gomoku',request),/不能申请/);
+    settle(w,pending[0]);
+    for (const args of [{text:undefined},{text:' '},{ply:19},{at:'G4'},{gameId:'old'},{kind:'xiangqi'}])
+      assert.match(await bot('gomoku',{...request,...args}),/不能申请/);
+    assert.match(await bot('gomoku',request),/等待玩家/);
+    w.onTurnEnded();
+    const ask=await get();
+    assert.equal(ask.undoRequest.text,request.text);
+    assert.deepEqual(ask.undoRequest.moves,['G4']);
+    assert.equal(ask.undoRequest.by,'assistant');
+    assert.deepEqual(ask.moves,s.moves);
+    await assert.rejects(ui('gomoku',{action:'move',gameId:s.id,rev:chat.rev,at:'G6'}),/等待/);
+    const answer={action:'answerUndo',requestId:ask.undoRequest.requestId,rev:chat.rev,gameId:s.id,agree:result==='accept'};
+    if (result==='timeout') t.mock.timers.tick(90_000);
+    else await ui('gomoku',answer);
+    await tick();
+    const done=await get();
+    assert.equal(done.turn,'player');
+    assert.equal(done.undoRequest.status,result==='accept'?'accepted':result==='decline'?'declined':'failed');
+    assert.deepEqual(replies,result==='timeout'?[]:[{agreed:result==='accept',reason:request.text}]);
+    if (result==='accept') {
+      assert.equal(inputs.length,11);
+      assert.match(inputs[10].prompt,/已撤回你走的 G4/);
+      assert.doesNotMatch(inputs[10].prompt,/和随后的应手/);
+      assert.notEqual(done.id,s.id);
+      assert.deepEqual(done.moves.slice(0,19).map((m:any)=>m.at),s.moves.slice(0,19).map((m:any)=>m.at));
+      assert.equal(done.moves.at(-1).at,'G5');
+    } else {
+      assert.equal(inputs.length,10);
+      assert.deepEqual(done.moves,s.moves);
+      assert.equal(done.id,s.id);
+    }
+    await assert.rejects(ui('gomoku',answer));
+    const again=await ui('gomoku',{action:'chat',gameId:done.id,rev:done.rev,text:'继续吧'});
+    assert.doesNotMatch(pending[1].render().text,/允许申请悔棋|先回顾自己上一手/);
+    settle(w,pending[1]);
+    assert.match(await bot('gomoku',{...request,gameId:again.id}),/不能申请/);
+    w.onTurnEnded();
+    await ui('gomoku',{action:'move',gameId:again.id,rev:again.rev,at:'G6'});
+    assert.equal(inputs.at(-1).canRequestUndo,false);
+  });
+}
+
+for (const [kind,first,reply] of [['chess','e2e4','e7e5'],['xiangqi','b2e2','b9c7'],['gomoku','F6','G4']]) {
+  test(kind+' 玩家回合的申请仅限本轮已投递的聊天，过期、跨桌或已结算的消息无效',async t=>{
+    const {w,ui,bot,pending}=fixture(t);
+    const panel=kind==='gomoku'?'gomoku':'chess';
+    const get=()=>ui(panel,{kind,action:'get'});
+    const send=(s:any)=>ui(panel,{kind,action:'chat',gameId:s.id,rev:s.rev,text:'你想换一步吗？'});
+    w.replyToChessChat=async()=> '多谢啦';
+    const start=await ui(panel,{action:'start',kind,gameId:'',rev:0,first:'player'});
+    await ui(panel,{kind,action:'move',gameId:start.id,rev:start.rev,at:first});
+    settle(w,pending[0]);
+    await bot(panel,{kind,action:'move',gameId:start.id,ply:1,at:reply});
+    w.onTurnEnded();
+    const request={action:'request_undo',gameId:start.id,ply:2,text:'我想换一步行吗？'};
+    const firstChat=await send(await get());
+    const event=pending[1];
+    w.onEventsSettled([{...event,source:'companion'}],'discarded');
+    w.onEventsSettled([{...event,source:'companion',contextDelivery:'archive-only'}],'delivered');
+    assert.match(await bot(panel,request),/不能申请/);
+    settle(w,event);
+    const second=await send(firstChat);
+    assert.equal(event.render(),null);
+    assert.match(await bot(panel,request),/不能申请/);
+    settle(w,pending[2]);
+    w.onTurnEnded();
+    assert.match(await bot(panel,request),/不能申请/);
+    const third=await send(second);
+    settle(w,pending[3]);
+    const description=await bot(panel,{action:'get',gameId:third.id,kind});
+    assert.match(description,/轮到玩家.*不能落子/);
+    assert.doesNotMatch(description,/只能聊天|只能 chat/);
+    assert.match(await bot(panel,{...request,kind:kind==='chess'?'xiangqi':'chess'}),/不能申请/);
+    assert.match(await bot(panel,request),/等待玩家/);
+    w.onTurnEnded();
+    const ask=await get();
+    assert.deepEqual(ask.undoRequest.moves,[reply]);
+    const back=await ui(panel,{kind,action:'answerUndo',gameId:start.id,rev:third.rev,requestId:ask.undoRequest.requestId,agree:true});
+    assert.equal(back.undoRequest.status,'accepted');
+    assert.equal(back.turn,'assistant');
+    assert.deepEqual(back.moves.map((m:any)=>m.at),[first]);
+    assert.match(pending[4].render().text,new RegExp('已撤回你走的 '+reply));
+    assert.doesNotMatch(pending[4].render().text,/允许申请悔棋/);
+  });
+}

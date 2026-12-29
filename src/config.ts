@@ -13,6 +13,7 @@ export interface CompanionConfig {
   idleWritingEnabled: boolean;
   expressionLearningEnabled: boolean;
   companionOwnerQq: string;
+  codexImageEnabled: boolean;
   selfieEnabled: boolean;
   selfieShareEnabled: boolean;
   selfiePreviewEnabled: boolean;
@@ -173,6 +174,7 @@ export const COMPANION_DEFAULTS: CompanionConfig = {
   idleWritingEnabled: true,
   expressionLearningEnabled: false,
   companionOwnerQq: '',
+  codexImageEnabled: false,
   selfieEnabled: false,
   selfieShareEnabled: false,
   selfiePreviewEnabled: false,
@@ -403,6 +405,10 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
         type: 'string', title: '主人 QQ 号',
         description: '用于识别允许学习的私聊，也是自拍唯一可发送的对象。留空时只学习桌宠对话，不能发送自拍。',
       },
+      'worlds.companion.codexImageEnabled': {
+        type: 'boolean', title: '用 Codex 后台生图',
+        description: '在桌宠或主人 QQ 私聊里让鲸鲸画图或自拍。QQ 需要启用本扩展的 QQ 通道并填写主人 QQ，成图自动回原私聊。使用本机 Windows 版 Codex 的登录额度，将画面描述和自拍参考图提交给 OpenAI，无需填写接口、模型和密钥。若开启闲时自拍，也改用 Codex。',
+      },
       'worlds.companion.selfieEnabled': {
         type: 'boolean', title: '允许闲时生成自拍',
         description: '生图服务可能收费。会向所选服务提交角色参考图、穿搭、活动和构图，不调用摄像头。默认只存本地相册。',
@@ -432,7 +438,7 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
         type: 'string', title: '日常穿搭', description: '留空时优先参考通话面板已确认的桌宠装扮，没有近期装扮则沿用角色参考图。',
       },
       'worlds.companion.selfieDailyLimit': {
-        type: 'integer', title: '每天最多尝试生图', minimum: 1, maximum: 5,
+        type: 'integer', title: '每天最多尝试闲时自拍', minimum: 1, maximum: 5,
         description: '默认每天一次，失败也占用次数。生成后留存或分享不会再次生图。',
       },
       'worlds.companion.idleQzoneEnabled': {
@@ -868,7 +874,7 @@ const MEMORY_KEYS = [
   'proactiveEnabled', 'proactiveDailyCap', 'proactiveDecision', 'proactiveClinginess',
   'idleGateMin', 'quietStart', 'quietEnd', 'sleepStart', 'sleepEnd',
   'agendaEnabled', 'energyDecayPerHour', 'journalInPrompt', 'idleActivitiesEnabled', 'idleWritingEnabled',
-  'expressionLearningEnabled', 'companionOwnerQq', 'selfieEnabled', 'selfieShareEnabled',
+  'expressionLearningEnabled', 'companionOwnerQq', 'codexImageEnabled', 'selfieEnabled', 'selfieShareEnabled',
   'selfieBaseUrl', 'selfieModel', 'selfieReferencePath', 'selfieOutfit', 'selfieDailyLimit', 'selfiePreviewEnabled',
   'memoryEnabled', 'memoryCapture', 'memoryRetentionDays', 'memoryNotesInPrompt',
   'userModelInPrompt', 'workingMemoryInPrompt', 'emotionEchoEnabled',

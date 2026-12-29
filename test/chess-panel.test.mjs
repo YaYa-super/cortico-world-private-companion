@@ -23,6 +23,8 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
   const page = await browser.newPage();
   const errors = [];
   let statusRev = 17, statusByKind = {}, requested;
+  let waitForUndo = false, beforeAssistantMove;
+  const answers=[];
   page.on('pageerror', e => errors.push(e.message));
   await page.setRequestInterception(true);
   page.on('request', req => req.url().startsWith('http') ? req.abort() : req.continue());
@@ -32,7 +34,26 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
       const kind = state?.kind ?? 'gomoku';
       return state && {...state, kind, name:'鲸鲸', modelEnabled:enabled, ...statusByKind[kind]};
     };
-    if (method !== 'tables') return invoke(method, args);
+    if (method !== 'tables') {
+      const {kind,action}=args[0];
+      if (action==='answerUndo') {
+        const {requestId,agree,gameId,rev}=args[0];
+        answers.push({kind,requestId,agree,gameId,rev});
+        const undoRequest={status:agree?'accepted':'declined',by:'assistant',text:''};
+        statusByKind[kind]=agree
+          ? {...beforeAssistantMove,id:'abcdef456789',rev:rev+1,undoRequest}
+          : {undoRequest};
+        statusRev++;
+        return invoke(method,[{action:'get',kind}]);
+      }
+      if (action==='undo' && waitForUndo) {
+        statusByKind[kind]={undoRequest:{status:'pending',text:''},moveStatus:'thinking'};
+        statusRev++;
+        return invoke(method,[{action:'get',kind}]);
+      }
+      if (action!=='get' && statusByKind[kind]?.undoRequest) delete statusByKind[kind].undoRequest;
+      return invoke(method, args);
+    }
     requested = args[0];
     const updates = {statusRev};
     for (const kind of ['chess','xiangqi','gomoku']) {
@@ -161,7 +182,11 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
   await fits(320);
   assert.equal(await topLeft(), 'a8');
   assert.equal(await hard(),false);
-  assert.match(await text(),/本局.*推理额度.*token.*普通聊天/);
+  const tooltip=await page.$eval('.cc-hard', b=>b.title);
+  assert.match(tooltip,/消耗更多 token.*本局.*普通聊天/);
+  assert.ok(tooltip.endsWith('\n[哦鲸鲸开始雷霆大思考吧！]'));
+  assert.equal(await page.$eval('.cc-hard', b=>b.getAttribute('aria-description')),tooltip);
+  assert.match(await text(),/消耗更多 token/);
   await click('困难模式');
   assert.equal(await hard(),true);
   assert.equal(room.snapshot('chess').rev,0, '开局前难度只在面板临时选择');
@@ -190,6 +215,7 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
   await select('e4');
   assert.equal(room.snapshot().moves[0].at, 'e2e4');
   assert.deepEqual(await page.evaluate(() => window.glides), ['e4']);
+  const noMoveTimer=async()=>assert.ok(await page.$$eval('.cc-shell [role=timer]',els=>els.every(n=>!n.offsetWidth)));
   await t.test('同一手的进度能独立刷新，保留输入、聊天高度和棋盘，不代走', async () => {
     const before = room.snapshot('chess');
     const layout = () => page.evaluate(() => ['.cc-friend','.cc-frame','.cc-log','.cc-compose'].map(css => {
@@ -213,19 +239,26 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
     for (const width of [320,1080]) {
       await fits(width);
       const start = await layout();
-      await update({moveStatus:'thinking',hard:true});
+      await update({moveStatus:'thinking',hard:true,chatHint:'正在看你的消息…'});
+      assert.equal(await page.$eval('.cc-chat-hint',n=>n.textContent),'正在看你的消息…');
+      assert.ok(await page.evaluate(()=>[...document.querySelectorAll('.cc-compose button,.cc-compose textarea')].every(el=>!el.disabled)));
       assert.equal(await hard(),true);
-      assert.match(await text(),/正在思考/);
+      assert.equal(await page.$eval('.cc-waiting',n=>n.innerText),'正在雷霆大思考中');
+      await noMoveTimer();
       assert.equal(await page.$eval('.cc-ask',b=>b.disabled),true);
-      await update({moveStatus:'recovering',moveHint:'<b>这手正在恢复</b>'});
+      await update({moveStatus:'recovering',moveHint:'<b>这手正在恢复</b>',chatHint:'这句没能回复，棋局不受影响。'});
+      assert.equal(await page.$eval('.cc-chat-hint',n=>n.textContent),'这句没能回复，棋局不受影响。');
       assert.equal(await hard(),false);
       assert.equal(await page.$('.cc-waiting b'),null);
       assert.equal(await page.$eval('.cc-waiting',n=>n.textContent),'<b>这手正在恢复</b>');
       await update({moveStatus:'stalled',moveHint:'请对方接着下'});
       assert.equal(await page.$eval('.cc-waiting',n=>n.dataset.phase),'stalled');
+      assert.equal(await page.$eval('.cc-waiting',n=>n.innerText),'请对方接着下');
+      await noMoveTimer();
       assert.equal(await page.$eval('.cc-ask',b=>b.disabled),false);
       assert.deepEqual(await layout(),start);
       await update({});
+      assert.equal(await page.$eval('.cc-chat-hint',n=>n.offsetWidth),0);
       assert.equal(await page.$('.cc-waiting[data-phase]'),null);
       assert.doesNotMatch(await text(), /这手正在恢复|请对方接着下/);
     }
@@ -236,22 +269,155 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
     await page.$eval('.cc-compose textarea',n=>{ n.value=''; });
     await fits(320);
   });
+  await t.test('思考文字后直接计时，回复聊天、重试和切桌都保留本手已用时间',async()=>{
+    const started=await page.evaluate(()=>Date.now()-22000);
+    const update=async data=>{
+      statusByKind.chess={moveStatus:'thinking',hard:true,moveStartedAt:started,...data};
+      statusRev++;
+      await poll();
+    };
+    const hint='.cc-status .cc-waiting';
+    const progress=()=>page.$eval(hint,n=>n.innerText);
+    const seconds=()=>page.$eval(hint+' [role=timer]',n=>Number(n.innerText.match(/\d+/)?.[0]));
+    await update({moveLastActivityAt:started+37000});
+    assert.equal(await page.$eval('.cc-status .cc-chip',n=>n.innerText),'第 2 手');
+    assert.match(await progress(),/^正在雷霆大思考中\s*·\s*\d+\s*秒$/);
+    assert.match(await page.$eval(hint,n=>n.title),/正在雷霆大思考中[\s\S]*模型输出/);
+    assert.equal(await page.$('.cc-thinking,.cc-room [role=timer]'),null);
+    assert.ok(await page.$eval(hint,n=>n.scrollWidth<=n.clientWidth),'320px 下计时应完整显示');
+    const initial=await seconds();
+    assert.ok(initial>=38);
+    const before=requested;
+    await page.evaluate(async()=>{ window.clock+=1000; await window.poll(); });
+    assert.ok(await seconds()>initial);
+    assert.equal(requested,before,'本地计时不触发额外的棋局轮询');
+    statusByKind.chess.chatHint='正在看你的消息…';
+    await page.type('textarea','这步怎么样');
+    await click('发送');
+    assert.match(await progress(),/雷霆大思考/);
+    assert.equal(await page.$eval('.cc-chat-hint',n=>n.innerText),'正在看你的消息…');
+    assistant('chat',{kind:'chess',text:'我再瞧瞧'});
+    await update({});
+    assert.match(await page.$eval('.cc-log',n=>n.innerText),/我再瞧瞧/);
+    assert.equal(await page.$eval('.cc-chat-hint',n=>n.offsetWidth),0);
+    assert.match(await progress(),/雷霆大思考/);
+    const title=await page.$eval(hint,n=>n.title);
+    assert.match(title,/正在雷霆大思考中/);
+    assert.doesNotMatch(title,/模型输出/);
+    assert.ok(await seconds()>=initial+16);
+    await click('中国象棋');
+    await noMoveTimer();
+    await click('国际象棋');
+    assert.match(await progress(),/雷霆大思考/);
+    await update({moveStatus:'recovering'});
+    assert.match(await progress(),/^困难模式重试中\s*·\s*\d+\s*秒$/);
+    assert.ok(await seconds()>=initial+32);
+    await update({undoRequest:{status:'pending',text:''}});
+    await noMoveTimer();
+    await update({hard:false});
+    assert.match(await progress(),/^正在思考这一步…\s*·\s*\d+\s*秒$/);
+    await update({moveStatus:'recovering',hard:false});
+    assert.match(await progress(),/^正在重新确认棋局…\s*·\s*\d+\s*秒$/);
+    await update({moveStatus:'stalled',hard:false});
+    assert.equal(await progress(),'这步还没走成，可请对方接着下。');
+    await noMoveTimer();
+    delete statusByKind.chess;
+  });
   await motion('reduce');
   await click('请鲸鲸接着下');
   assert.match(room.takePrompt(), /e2e4|e4/);
   await click('电脑代下一手');
   assert.equal(room.snapshot().moves[1].by, 'computer');
+  await noMoveTimer();
   assert.deepEqual(await page.evaluate(() => window.glides), ['e4']);
   await motion('no-preference');
-  await click('悔棋');
+  await t.test('悔棋弹窗只在申请桌等待，结果短暂显示后不因轮询或切桌重复出现', async () => {
+    const start=room.snapshot('chess');
+    const waitSelector='.cc-undo-wait[role="dialog"]';
+    const statusSelector='.cc-undo-status[role="status"]';
+    const visibleText=selector=>page.evaluate(css=>{
+      const el=document.querySelector(css);
+      return el?.getClientRects().length && getComputedStyle(el).visibility==='visible' ? el.textContent : '';
+    },selector);
+    const waiting=()=>visibleText(waitSelector);
+    const feedback=()=>visibleText(statusSelector);
+    const update=async (status,text)=>{
+      statusByKind.chess={undoRequest:{status,text}};
+      statusRev++;
+      await poll();
+    };
+    const dismissed=async ()=>{
+      await page.waitForFunction(css=>{
+        const el=document.querySelector(css);
+        return !el?.getClientRects().length || getComputedStyle(el).visibility==='hidden' || !el.textContent;
+      },{timeout:6000},statusSelector);
+      // 后端仍保留同一条结果。强制全量轮询，不能再次弹出。
+      statusRev++;
+      await poll();
+      assert.equal(await feedback(),'');
+      assert.equal(await waiting(),'');
+    };
+    waitForUndo=true;
+    await page.type('textarea','draft');
+    await click('申请悔棋');
+    assert.deepEqual(room.snapshot('chess'),start);
+    assert.match(await waiting(),/已向鲸鲸申请悔棋/);
+    assert.equal(await feedback(),'');
+    assert.doesNotMatch(await text(),/正在思考|电脑代下一手|请鲸鲸接着下/);
+    assert.ok(await page.evaluate(()=>document.querySelector('.cc-grid').inert &&
+      [...document.querySelectorAll('.cc-hard,.cc-compose button,.cc-compose textarea')].every(el=>el.disabled)));
+    await fits(320);
+    await click('退出棋局');
+    await click('取消');
+    assert.ok(await waiting());
+    await click('中国象棋');
+    assert.equal(await waiting(),'');
+    await click('国际象棋');
+    assert.ok(await waiting());
+    await update('declined','<b>先试试看</b>');
+    assert.equal(await waiting(),'');
+    assert.match(await feedback(),/鲸鲸没有同意.*<b>先试试看<\/b>/);
+    assert.equal(await page.$('.cc-undo-status b'),null);
+    assert.equal(await page.$eval('textarea',el=>el.disabled),false);
+    await dismissed();
+    await click('中国象棋');
+    await click('国际象棋');
+    assert.equal(await feedback(),'');
+    await click('申请悔棋');
+    assert.ok(await waiting());
+    await update('failed','没有收到答复');
+    assert.equal(await waiting(),'');
+    assert.match(await feedback(),/申请未完成.*没有收到答复/);
+    assert.ok(await page.evaluate(()=>!document.querySelector('.cc-grid').inert &&
+      [...document.querySelectorAll('.cc-hard,.cc-compose button,.cc-compose textarea')].every(el=>!el.disabled)));
+    assert.deepEqual(room.snapshot('chess'),start);
+    await click('申请悔棋');
+    assert.ok(await waiting());
+    assert.equal(await feedback(),'');
+    await click('五子棋');
+    room.invoke('chess',[{action:'undo',kind:'chess',gameId:start.id,rev:start.rev}]);
+    await update('accepted','这次可以哦');
+    assert.equal(await waiting(),'');
+    assert.equal(await feedback(),'');
+    await click('国际象棋');
+    assert.equal(await waiting(),'');
+    assert.match(await feedback(),/鲸鲸同意了.*这次可以哦/);
+    assert.equal(await page.$eval('textarea',el=>el.value),'draft');
+    assert.equal(await page.$eval('.cc-grid',el=>el.inert),false);
+    await dismissed();
+    await page.$eval('textarea',el=>{ el.value=''; });
+    await fits(320);
+    waitForUndo=false;
+  });
   assert.equal(room.snapshot().moves.length, 0);
   await click('翻转');
   assert.equal(await topLeft(), 'h1');
   await drag('e2','e5');
   assert.equal(room.snapshot().moves.length, 0);
   await drag('e2','e4',true);
+  assert.equal(await page.evaluate(()=>document.querySelector('.cc-undo-status')?.innerText || ''),'');
   assert.deepEqual(room.snapshot().moves.map(m=>m.at), ['e2e4']);
-  await click('悔棋');
+  await click('申请悔棋');
   await click('翻转');
   await fits(1080);
   for (const [ours,theirs] of [['a2a4','h7h5'],['a4a5','h5h4'],['a5a6','h4h3'],['a6b7','h3g2']]) {
@@ -358,7 +524,7 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
       await checkKings(at);
       assert.equal(await page.evaluate(() => window.shatters),after,'重新绘制终局不重播');
       if (preference === 'reduce') await click('再来一局');
-      else await click('悔棋');
+      else await click('申请悔棋');
       assert.equal(room.snapshot('chess').status,'playing');
       await checkKings();
       await click('退出棋局');
@@ -429,7 +595,7 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
         const last = await page.$$eval('.cc-last', cells => cells.map(el => el.dataset.at).sort());
         assert.deepEqual(last, [move.slice(0,2),move.slice(2)].sort());
       } else assert.match(await text(), /H8/);
-      await click('悔棋');
+      await click('申请悔棋');
       const states = current();
       assert.equal(states[i].moves.length, 0);
       assert.notEqual(states[i].id, before[i].id);
@@ -438,6 +604,66 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
       await click('确认退出');
     }
     assert.deepEqual(current().map(s => s.status), ['idle','idle','idle']);
+  });
+
+  for (const single of [true,false]) await t.test('鲸鲸申请悔棋时显示想撤回的'+(single?'一手':'两手')+'，由玩家明确同意或拒绝',async()=>{
+    const priorAnswers=answers.length;
+    await click('国际象棋');
+    await click('执白');
+    await click('开始对局');
+    await move('e2e4');
+    beforeAssistantMove=room.snapshot('chess');
+    assistant('move',{kind:'chess',at:'e7e5'});
+    await poll();
+    if (!single) await move('g1f3');
+    const start=room.snapshot('chess');
+    const moves=single?['e7e5']:['e7e5','g1f3'];
+    assert.deepEqual(start.moves.map(m=>m.at),['e2e4',...moves]);
+    const dialog='.cc-undo-wait[role="dialog"]';
+    const offer=async requestId=>{
+      statusByKind.chess={undoRequest:{status:'pending',by:'assistant',requestId,
+        text:'<b>让我重走一步嘛</b>',moves}};
+      statusRev++;
+      await poll();
+      const prompt=await page.$eval(dialog,el=>el.innerText);
+      assert.match(prompt,/<b>让我重走一步嘛<\/b>/);
+      assert.match(prompt,/e7e5/i);
+      if (single) {
+        assert.match(prompt,/只撤回鲸鲸的 e7e5/);
+        assert.doesNotMatch(prompt,/和你的|g1f3/i);
+      } else assert.match(prompt,/和你的 g1f3/i);
+      assert.doesNotMatch(prompt,/已向鲸鲸申请悔棋|undefined/);
+      assert.equal(await page.$(dialog+' b'),null);
+      const buttons=await page.$$eval(dialog+' button',els=>els.filter(e=>!e.disabled && e.offsetWidth).map(e=>e.innerText.trim()));
+      assert.ok(buttons.includes('同意') && buttons.includes('拒绝'));
+      assert.equal(await page.$eval('.cc-grid',el=>el.inert),true);
+    };
+    const response=async (requestId,agree)=>{
+      const previous=answers.length;
+      await click(agree?'同意':'拒绝');
+      assert.equal(answers.length,previous+1);
+      assert.deepEqual(answers.at(-1),{kind:'chess',requestId,agree,gameId:start.id,rev:start.rev});
+      assert.equal(await page.evaluate(css=>!!document.querySelector(css)?.offsetWidth,dialog),false);
+      assert.equal(await page.$eval('.cc-grid',el=>el.inert),false);
+      assert.ok(await page.$eval('.cc-undo-status[role="status"]',el=>el.offsetWidth && el.innerText.trim()));
+    };
+    await fits(320);
+    await offer('abc');
+    await click('中国象棋');
+    assert.equal(await page.evaluate(css=>!!document.querySelector(css)?.offsetWidth,dialog),false);
+    await click('国际象棋');
+    assert.equal(answers.length,priorAnswers);
+    await response('abc',false);
+    assert.deepEqual(room.snapshot('chess'),start);
+    assert.equal(await page.$eval('[data-at="g1"]',el=>!el.disabled),single);
+    await offer('def');
+    await response('def',true);
+    assert.equal(await page.$eval('[data-at="g1"]',el=>el.disabled),true);
+    assert.deepEqual(await page.$$eval('.cc-last',cells=>cells.map(c=>c.dataset.at).sort()),['e2','e4']);
+    delete statusByKind.chess;
+    room.invoke('chess',[{action:'exit',kind:'chess',gameId:start.id,rev:start.rev}]);
+    statusRev++;
+    await poll();
   });
 
   assistant('invite',{kind:'xiangqi',text:'<img src=x>来下棋'});
@@ -500,6 +726,7 @@ test('棋室 · 三种棋局、合法落点、翻转、升变、悔棋、聊天�
   await click('开始对局');
   assert.equal(await topLeft(),'i0');
   assert.match(await text(), /本地练习/);
+  assert.doesNotMatch(await text(),/申请悔棋/);
   await click('电脑代下一手');
   assert.equal(room.snapshot().moves.length,1);
   assert.deepEqual(errors,[]);

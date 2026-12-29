@@ -18,7 +18,7 @@ const sections = [
   { id: 'quick', name: '常用', color: '#52866d', keys: 'idleActivitiesEnabled proactiveEnabled biliSelfWatchEnabled idleQzoneEnabled qqChannelEnabled biliChannelEnabled' },
   { id: 'life', name: '生活与联系', color: '#b28245', keys: 'displayName idleActivitiesEnabled proactiveEnabled proactiveDailyCap quietStart quietEnd', more: 'idleWritingEnabled styleNote agendaEnabled sleepStart sleepEnd energyDecayPerHour proactiveDecision proactiveClinginess idleGateMin weatherEnabled weatherCity holidayEnabled' },
   { id: 'memory', name: '记忆', color: '#8c789c', keys: 'memoryEnabled memoryCapture memoryRetentionDays journalInPrompt', more: 'memoryNotesInPrompt userModelInPrompt workingMemoryInPrompt emotionEchoEnabled musingEnabled musingIdleHours musingDailyCap mergeEnabled mergeSimilarity mindLogLevel gitmemWorkspace gitmemReadThrough' },
-  { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq selfieEnabled selfieShareEnabled', more: 'selfieBaseUrl selfieModel selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled' },
+  { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq codexImageEnabled selfieEnabled selfieShareEnabled', more: 'selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled selfieBaseUrl selfieModel' },
   { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
   { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice' },
   { id: 'media', name: '感知与联网', color: '#6d9389', keys: 'screenEnabled webSearchEnabled preferLocalMediaVision mediaAutoCaptionEnabled', more: 'screenProbeAfterMinutes screenProbeSalience screenProbeIdleLimitSeconds webSearchModel webSearchMaxSearches webSearchMaxTokens mediaCaptionBaseUrl mediaCaptionModel mediaCaptionCommand' },
@@ -151,7 +151,7 @@ return { panels: { settings: { async mount(ctx) {
     const change = () => {
       const v = input.type === 'checkbox' ? input.checked : input.type === 'number' && input.value !== '' ? input.valueAsNumber : input.value;
       if (Object.is(v, field.value)) draft.delete(key); else draft.set(key, v);
-      if (key === 'selfieBaseUrl') syncSelfieKey?.(false);
+      if (key === 'selfieBaseUrl' || key === 'codexImageEnabled') syncSelfieKey?.(false);
       const error = validate(field, v);
       input.setAttribute('aria-invalid', String(Boolean(error)));
       status(error ? name + ' · ' + error : undefined, Boolean(error));
@@ -192,6 +192,13 @@ return { panels: { settings: { async mount(ctx) {
     let revision = 0, configured = false, loading = false, message = '';
     const baseUrl = () => fields.get('selfieBaseUrl').value || '';
     function draw() {
+      const codex = draft.get('codexImageEnabled') ?? fields.get('codexImageEnabled')?.value;
+      if (codex) {
+        input.value = '';
+        input.disabled = submit.disabled = clear.disabled = true;
+        hint.textContent = '使用本机 Codex 登录，以下密钥与接口配置暂不使用。';
+        return;
+      }
       const changed = draft.has('selfieBaseUrl');
       if (changed) input.value = '';
       hint.textContent = changed ? '请先保存新地址，再为此地址重新设置密钥。'
@@ -4371,6 +4378,7 @@ const CSS = /*css*/`
 .cc-tabs button:hover{background:#edf8fe}
 .cc-tabs button[aria-pressed=true]{background:#fff;color:#096fae;box-shadow:0 3px 1px #c2d9e9,0 4px 10px #6e9eba33}
 .cc-tabs button[data-active=true]:after{content:"";width:7px;height:7px;background:#19b091;border-radius:50%;position:absolute;top:8px;right:9px}
+.cc-tabs button[data-offer=true]:after{background:#ff922e;box-shadow:0 0 0 2px white}
 .cc-tabs .cc-symbol{width:34px;height:34px;display:inline-grid;place-items:center;flex:none}
 .cc-symbol .cc-piece{width:100%;height:100%;position:static}
 .cc-wrap{display:grid;grid-template-columns:minmax(0,1fr) minmax(276px,34%);gap:clamp(14px,2cqw,22px)}
@@ -4461,6 +4469,41 @@ const CSS = /*css*/`
 .cc-choices{display:flex;gap:7px;margin:12px 0;justify-content:center}.cc-choices .cc-btn{flex-direction:column;padding:6px;flex:1}
 .cc-choices .cc-btn .cc-piece{width:37px;height:37px}
 .cc-foot{margin-top:14px;gap:7px;font-size:12px;color:var(--muted)}.cc-foot .cc-btn{padding:4px 10px;font-size:12px;min-height:31px}
+.cc-undo-wait{position:absolute;z-index:8;inset:0;display:grid;place-items:center;border-radius:inherit;
+  background:#102d4b60;backdrop-filter:blur(2px);padding:10px;overflow:auto;overscroll-behavior:contain}
+.cc-undo-card{position:relative;text-align:center;color:var(--ink);font:14px/1.5 var(--sans);padding:16px;
+  width:min(100%,310px);border:2px solid white;border-radius:21px;background:linear-gradient(#e9f7ff,#fff 64%);
+  box-shadow:0 4px 0 #c9dfed,0 12px 32px #102d4b38}
+.cc-undo-card strong{display:block;font-size:16px}
+.cc-undo-card .cc-friend{width:52px;height:52px;border-radius:50%;margin:0 auto 8px;mix-blend-mode:normal;
+  box-shadow:0 0 0 3px #fff,0 4px 12px #4285a333}
+.cc-undo-card small{display:block;color:var(--muted);font-size:12px;margin-top:6px}
+.cc-undo-quote{margin:9px 0;font-weight:500;white-space:pre-wrap;max-height:6em;overflow:auto;user-select:text}
+.cc-undo-actions{display:flex;justify-content:center;gap:10px;margin-top:13px}
+.cc-undo-actions button{flex:1}
+.cc-undo-dots{display:flex;gap:6px;justify-content:center;margin:14px 0 2px}
+.cc-undo-dots i{border-radius:50%;width:7px;height:7px;background:var(--action)}
+@keyframes cc-undo-light{0%,100%{opacity:.22}50%{opacity:1}}
+@keyframes cc-undo-fade{0%,100%{opacity:0}5%,92%{opacity:1}}
+@media(prefers-reduced-motion:no-preference){
+  .cc-undo-dots i{animation:cc-undo-light 1.2s ease-in-out infinite}
+  .cc-undo-dots i:nth-child(2){animation-delay:.16s}
+  .cc-undo-dots i:last-child{animation-delay:.32s}
+  .cc-undo-status:not(:empty){animation:cc-undo-fade var(--stay) ease-in-out both}
+}
+.cc-undo-status{position:absolute;z-index:9;bottom:9%;left:50%;transform:translateX(-50%);pointer-events:none;
+  display:flex;align-items:baseline;gap:9px;padding:12px 16px;width:max-content;max-width:min(92%,360px);
+  box-shadow:0 6px 24px #102d4b38;border:2px solid #ffffffc9;border-radius:16px;font:14px/1.5 var(--sans)}
+.cc-undo-status:empty{display:none}.cc-undo-status:before{content:'…';align-self:flex-start;flex:none;display:grid;place-items:center;
+  width:20px;height:20px;border-radius:50%;font:800 14px/1 var(--sans);background:#fff}
+.cc-undo-status[data-status=accepted]{background:#dff6ed;color:#13674e}
+.cc-undo-status[data-status=accepted]:before{content:'✓'}
+.cc-undo-status[data-status=declined]{background:#fff0d5;color:#855516}
+.cc-undo-status[data-status=declined]:before{content:'–'}
+.cc-undo-status[data-status=failed]{background:#ffeae4;color:#a13928}
+.cc-undo-status[data-status=failed]:before{content:'!'}
+.cc-undo-status span{display:block;margin-top:2px;white-space:pre-wrap}
+.cc-shell .cc-hard:disabled,.cc-compose textarea:disabled{opacity:.6}
 .cc-card{background:#fff;box-shadow:0 3px 0 #dce8f284;border:2px solid var(--line);border-radius:18px;padding:15px;min-width:0}
 .cc-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px}
 .cc-status h3{font:800 19px/1.45 var(--sans);margin:0;color:var(--ink);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
@@ -4472,7 +4515,9 @@ const CSS = /*css*/`
 .cc-shell .cc-hard[aria-checked=true]{color:var(--accent)}
 .cc-hard[aria-checked=true]:before{background:var(--action)}.cc-hard[aria-checked=true]:after{transform:translateX(14px)}
 @media (prefers-reduced-motion:no-preference){.cc-hard:before{transition:background .16s}.cc-hard:after{transition:transform .16s}}
-.cc-status .cc-waiting{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cc-status .cc-waiting{display:flex;align-items:baseline;white-space:nowrap}
+.cc-waiting>span:first-child{overflow:hidden;text-overflow:ellipsis}
+.cc-waiting [role=timer]{flex:none;white-space:pre;font-variant-numeric:tabular-nums}
 .cc-status .cc-waiting[data-phase]{color:var(--accent)}
 .cc-status .cc-waiting[data-phase=recovering]{color:#966013}
 .cc-status .cc-waiting[data-phase=stalled]{color:#af4537}
@@ -4490,6 +4535,10 @@ const CSS = /*css*/`
 .cc-move{display:grid;grid-template-columns:2em 1fr 1fr;gap:4px;align-items:baseline;padding:4px;color:var(--muted);border-radius:7px}
 .cc-move:nth-child(odd){background:#7b8ea611}.cc-played{color:var(--ink)}.cc-current{color:var(--accent);font-weight:800}
 .cc-room{display:flex;flex:1 1 auto;flex-direction:column;gap:9px}
+.cc-chat-head{flex-wrap:nowrap;gap:5px}
+.cc-chat-head strong{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cc-chat-hint{margin-left:auto;color:var(--accent);font-size:12px}
+.cc-chat-hint:empty{display:none}
 .cc-log{flex:1 1 0;contain:size;min-height:100px;max-height:450px;overscroll-behavior:contain;overflow:auto}
 .cc-bubble{white-space:pre-wrap;width:fit-content;padding:7px 10px;background:#eef3f6;margin:5px 0;max-width:90%;border-radius:4px 13px 13px}
 .cc-bubble.cc-me{margin-left:auto;background:var(--tint);border-radius:13px 4px 13px 13px}
@@ -4720,7 +4769,7 @@ return { panels: { chess: { async mount(ctx) {
   const status = div('cc-card cc-status'), history = div('cc-card cc-history'), sheet = div('cc-sheet');
   const note = div('cc-note'), heading = el('h3'), hint = div('cc-sub'), actions = div('cc-actions');
   const headingRow = div('cc-heading');
-  const difficultyInfo='困难模式只提高本局走棋的推理额度，可能更慢、消耗更多 token，不影响普通聊天。';
+  const difficultyInfo='困难模式下，鱼鱼会想得更久，可能消耗更多 token。只对本局生效，不影响普通聊天。\n[哦鲸鲸开始雷霆大思考吧！]';
   const difficulty=button('困难模式',()=>{
     if (busy || disposed || !state || state.modelEnabled===false) return;
     if (state.status==='playing') return void act('difficulty',{hard:!state.hard});
@@ -4735,11 +4784,16 @@ return { panels: { chess: { async mount(ctx) {
   note.setAttribute('role','alert');
   heading.setAttribute('aria-live','polite');
   hint.setAttribute('aria-live','polite');
+  const moveLabel=span(''), moveTime=span('');
+  moveTime.setAttribute('role','timer');
+  moveTime.setAttribute('aria-live','off');
   status.append(headingRow,hint,actions);
   const help = div('cc-card cc-help'), guide = div('cc-card cc-guide'), room = div('cc-card cc-room'), log = div('cc-log');
-  const label = el('strong'), title = div('cc-flex'), form = el('form','cc-compose');
+  const label = el('strong'), title = div('cc-flex cc-chat-head'), form = el('form','cc-compose');
   const input = el('textarea'), submit = el('button','cc-btn cc-primary','发送');
-  title.append(label);
+  const chatHint=el('span','cc-chat-hint');
+  chatHint.setAttribute('role','status');
+  title.append(label,chatHint);
   input.rows = 2;
   input.placeholder = '说点什么…';
   input.maxLength = 240;
@@ -4750,6 +4804,13 @@ return { panels: { chess: { async mount(ctx) {
   room.append(title,log,form);
   const hero = div('cc-hero'), speech = div('cc-speech'), talk = span(''), friend = div('cc-friend');
   const result = div('cc-result');
+  const undoWait=div('cc-undo-wait'), undoStatus=div('cc-undo-status');
+  undoWait.setAttribute('role','dialog');
+  undoWait.setAttribute('aria-live','polite');
+  undoWait.hidden=true;
+  frame.append(undoWait,undoStatus);
+  undoStatus.setAttribute('role','status');
+  undoStatus.setAttribute('aria-atomic','true');
   speech.append(talk);
   hero.append(harbor(),friend,speech);
   left.append(note,hero,seats,frame,result,foot);
@@ -4766,12 +4827,15 @@ return { panels: { chess: { async mount(ctx) {
   const color = light => gomoku ? (light ? '黑' : '白') : light ? (east ? '红' : '白') : '黑';
   const light = code => code.toUpperCase() === code;
   const titleOf = code => color(light(code)) + (east ? eastern[code] : western[code.toLowerCase()]);
-  const myTurn = () => state.status === 'playing' && state.turn === 'player';
+  const pendingUndo = s => s?.undoRequest?.status==='pending';
+  const myTurn = () => state.status === 'playing' && state.turn === 'player' && !pendingUndo(state);
   const files = 'abcdefghi';
   const win = doc.defaultView;
-  let reactionTimer, impactTimer;
+  const undoResults=new Map();
+  let reactionTimer, impactTimer, toastTimer;
   ctx.own({dispose(){
     disposed=true;
+    win.clearTimeout(toastTimer);
     cancelDrag();
     win.clearTimeout(reactionTimer);
     win.clearTimeout(impactTimer);
@@ -5211,31 +5275,120 @@ return { panels: { chess: { async mount(ctx) {
     if (top==null) log.scrollTop = log.scrollHeight;
     else log.scrollTop += log.firstElementChild.getBoundingClientRect().top - log.getBoundingClientRect().top - top;
   }
-  // 走棋进度有独立版本，变化时只更新这张卡片，保留盘面、聊天滚动位置和未发出的文字。
+  function hideToast() {
+    win.clearTimeout(toastTimer);
+    undoStatus.replaceChildren();
+    delete undoStatus.dataset.status;
+  }
+  function toastUndo(request) {
+    hideToast();
+    const theirs=request.by==='assistant';
+    const messages={
+      accepted:theirs?'你同意了，轮到'+name()+'重新走棋':name()+'同意了，已收回上一步',
+      declined:theirs?'你拒绝了悔棋，棋局照旧':name()+'没有同意，棋局照旧',
+      failed:'悔棋申请未完成',
+    };
+    if (!Object.hasOwn(messages,request.status)) return;
+    const body=div('');
+    body.append(el('strong','',messages[request.status]));
+    if (request.text) body.append(span(request.text));
+    const ms=Math.max(3500,Math.min(9000,(request.text?.length||0)*110));
+    undoStatus.style.setProperty('--stay',ms+'ms');
+    undoStatus.dataset.status=request.status;
+    undoStatus.replaceChildren(body);
+    toastTimer=win.setTimeout(hideToast,ms);
+  }
+  function drawUndo(request) {
+    if (request?.status!=='pending') {
+      undoWait.hidden=true;
+      undoWait.replaceChildren();
+      if (undoResults.has(kind)) {
+        toastUndo(undoResults.get(kind));
+        undoResults.delete(kind);
+      } else if (!request) hideToast();
+      return;
+    }
+    hideToast();
+    const theirs=request.by==='assistant';
+    const title=theirs?name()+'想悔棋':'已向'+name()+'申请悔棋';
+    const card=div('cc-undo-card');
+    card.append(div('cc-friend'),el('strong','',title));
+    if (theirs) {
+      const [own,reply]=request.moves || [];
+      const detail=reply ? '同意后撤回'+name()+'的 '+own+' 和你的 '+reply :
+        '同意后只撤回'+name()+'的 '+(own || '上一手');
+      card.append(div('cc-undo-quote',request.text),el('small','',detail));
+      const choices=div('cc-undo-actions');
+      const answer=agree=>void act('answerUndo',{requestId:request.requestId,agree});
+      choices.append(button('拒绝',()=>answer(false)),button('同意',()=>answer(true),'cc-primary'));
+      card.append(choices);
+    } else {
+      const dots=div('cc-undo-dots');
+      dots.setAttribute('aria-hidden','true');
+      dots.append(el('i'),el('i'),el('i'));
+      card.append(el('small','','棋局已暂停，正在等待答复'),dots);
+    }
+    undoWait.setAttribute('aria-label',title);
+    undoWait.replaceChildren(card);
+    undoWait.hidden=false;
+  }
+  // 计时只看本手开始时间，不随聊天、切桌和自动重试重置，也不为计时发网络请求。
+  function tickMoveClock(now) {
+    if (moveTime.hidden || moveTime.parentNode!==hint) return;
+    const seconds=at=>Math.max(0,Math.floor((now-at)/1000));
+    const elapsed=' · '+seconds(state.moveStartedAt)+' 秒';
+    if (moveTime.textContent!==elapsed) moveTime.textContent=elapsed;
+    const last=state.moveLastActivityAt;
+    const detail=Number.isFinite(last) && last>=state.moveStartedAt
+      ? '，最近收到模型输出是在 '+seconds(last)+' 秒前' : '';
+    const titleText=moveLabel.textContent+detail;
+    if (hint.title!==titleText) hint.title=titleText;
+  }
+  // 进度变化只更新文字，保留盘面、聊天滚动位置和未发出的文字。
   function updateOptions() {
     const live=state.status==='playing', model=state.modelEnabled!==false;
+    const progress=state.chatHint || '';
+    if (chatHint.textContent!==progress) chatHint.textContent=progress;
     difficulty.hidden=!model || !!confirming;
     difficulty.setAttribute('aria-checked',String(live ? !!state.hard : startHard));
-    const waiting=live && model && !confirming && state.turn==='assistant';
+    const waiting=live && model && !confirming && !pendingUndo(state) && state.turn==='assistant';
     hint.classList.toggle('cc-waiting',waiting);
     if (!waiting) {
+      moveTime.hidden=true;
       delete hint.dataset.phase;
       hint.removeAttribute('title');
       return;
     }
-    const phases={thinking:'正在思考这一步…',recovering:'正在重新确认棋局…',stalled:'这步还没走成，可请对方接着下。'};
+    const phases={thinking:state.hard?'正在雷霆大思考中':'正在思考这一步…',
+      recovering:state.hard?'困难模式重试中':'正在重新确认棋局…',stalled:'这步还没走成，可请对方接着下。'};
     const phase=state.moveStatus;
     const ask=actions.querySelector('.cc-ask');
-    if (ask) ask.disabled=phase==='thinking' || phase==='recovering';
+    const active=phase==='thinking' || phase==='recovering';
+    if (ask) ask.disabled=active;
     if (Object.hasOwn(phases,phase)) hint.dataset.phase=phase;
     else delete hint.dataset.phase;
     const message=state.moveHint || phases[hint.dataset.phase] || '可以等对方落子，或请电脑代下这一步。';
-    if (hint.textContent!==message) hint.textContent=message;
-    hint.title=message;
+    if (hint.firstChild!==moveLabel) hint.replaceChildren(moveLabel,moveTime);
+    if (moveLabel.textContent!==message) moveLabel.textContent=message;
+    moveTime.hidden=!active || !Number.isFinite(state.moveStartedAt);
+    if (moveTime.hidden) {
+      moveTime.textContent='';
+      hint.title=message;
+    } else tickMoveClock(Date.now());
   }
   function render(prev = state, sent = false) {
     const s = state, live = s.status==='playing', ended = s.status==='finished', invited = s.status==='invited';
     const active = live || ended, model = s.modelEnabled!==false, mine = (active ? s.first : first)==='player';
+    const pending=pendingUndo(s);
+    difficulty.disabled=input.disabled=submit.disabled=pending;
+    if (pending) {
+      cancelDrag();
+      selected=dropped='';
+      promote.hidden=true;
+      if (confirming!=='exit') confirming='';
+    }
+    grid.inert=pending || !promote.hidden;
+    drawUndo(s.undoRequest);
     app.classList.toggle('cc-east',east);
     app.classList.toggle('cc-west',!east&&!gomoku);
     app.classList.toggle('cc-gomoku',gomoku);
@@ -5265,11 +5418,13 @@ return { panels: { chess: { async mount(ctx) {
     tools.append(button('翻转',()=>{ reversed=!reversed; drawBoard(); }));
     const confirm = action => { if (!promote.hidden) cancelPromotion(); confirming=action; render(); };
     if (active) {
-      const undo = button('悔棋',()=>void act('undo'));
-      undo.disabled=!s.canUndo;
-      undo.title='收回你上一步和对方的应手';
-      tools.append(undo);
-      if (live) tools.append(button('认输',()=>confirm('resign')));
+      if (model) {
+        const undo = button(pending ? (s.undoRequest.by==='assistant'?'待答复':'已申请') : '申请悔棋',()=>void act('undo'));
+        undo.disabled=pending || !s.canUndo || !!confirming;
+        undo.title=pending && s.undoRequest.by==='assistant' ? '请先答复'+name()+'的申请' : name()+'同意后，收回你上一步和对方的应手';
+        tools.append(undo);
+      }
+      if (live && !pending) tools.append(button('认输',()=>confirm('resign')));
       tools.append(button('退出棋局',()=>live ? confirm('exit') : void act('exit')));
     } else if (invited) tools.append(button('婉拒邀请',()=>void act('exit')));
     actions.replaceChildren();
@@ -5289,6 +5444,10 @@ return { panels: { chess: { async mount(ctx) {
       heading.textContent=quit ? '要退出棋局吗？' : '确认认输吗？';
       hint.textContent=quit ? '退出会清除这盘棋。切换面板则会保留进度。' : '认输会结束本局，无法悔棋。';
       actions.append(button('取消',()=>confirm('')),button(quit ? '确认退出' : '确认认输',()=>void act(confirming),'cc-warn'));
+    } else if (pending) {
+      const theirs=s.undoRequest.by==='assistant';
+      heading.textContent=theirs?'等待你的答复':'等待'+name()+'答复';
+      hint.textContent=theirs?'90 秒内未答复就按原棋局继续。':'棋局已暂停，可以先切换棋桌。';
     } else if (live) {
       heading.textContent = (s.check?'将军！':'') + next;
       if (myTurn() || !model) hint.textContent = myTurn() ? '' : '本地练习，点下方按钮让电脑走棋。';
@@ -5317,7 +5476,7 @@ return { panels: { chess: { async mount(ctx) {
       const latest = s.chat.at(-1);
       const lastText = latest?.by==='assistant' && (invited || latest.ply===s.moves.length) ? latest.text : '';
       const activeColor = color(mine);
-      const message = ended && s.reason==='逼和' ? '没有合法走法，王也没被将军。这局和棋！' :
+      const message = pending ? '…' : ended && s.reason==='逼和' ? '没有合法走法，王也没被将军。这局和棋！' :
         lastText || (ended ? won : invited ? name()+'邀你下棋。' :
         !live ? '选个棋色吧，'+color(true)+'方先走！' : s.check ? (myTurn()?(east?'小心被将军！':'小心你的王！'):'要想办法解将了。') :
         myTurn() ? (gomoku ? '你执'+activeColor+'，想落在哪里？' : '你执'+activeColor+'，点一下棋子就能看到落点。') : '轮到'+name()+'走棋了。');
@@ -5330,7 +5489,8 @@ return { panels: { chess: { async mount(ctx) {
     heading.title=heading.textContent;
     updateOptions();
     // 同一手的聊天更新只改消息。保留拖动、升变选项和正在播放的将杀效果。
-    const chatOnly = prev && prev!==s && prev.id===s.id && prev.status===s.status && prev.moves.length===s.moves.length;
+    const chatOnly = prev && prev!==s && prev.id===s.id && prev.status===s.status &&
+      prev.moves.length===s.moves.length && pendingUndo(prev)===pending;
     if (!chatOnly) {
       drawBoard();
       animateMove(prev);
@@ -5358,10 +5518,13 @@ return { panels: { chess: { async mount(ctx) {
       const status=tables[key]?.status;
       tab.setAttribute('aria-pressed',String(kind===key));
       tab.dataset.active=String(kind!==key && ['invited','playing'].includes(status));
-      tab.title=games[key]+({invited:' · 有邀请',playing:' · 对局中',finished:' · 已结束'}[status] || '');
+      const offer=pendingUndo(tables[key]) && tables[key].undoRequest.by==='assistant';
+      tab.dataset.offer=String(offer);
+      tab.title=games[key]+(offer?' · 请答复悔棋申请':{invited:' · 有邀请',playing:' · 对局中',finished:' · 已结束'}[status] || '');
     }
   }
   function selectKind(key) {
+    hideToast();
     if (state) drafts[kind]={id:state.id,text:input.value,reversed,first,startHard,status:state.status};
     const next=tables[key], draft=drafts[key]?.id===next.id ? drafts[key] : null;
     kind=key;
@@ -5381,10 +5544,17 @@ return { panels: { chess: { async mount(ctx) {
   }
   function apply(key,next,action='') {
     if (disposed || !next || next.rev<tables[key]?.rev) return;
+    // 结果只在等待结束时入队。切到别桌时先保留，返回后展示一次。
+    const request=next.undoRequest;
+    if (!request || pendingUndo(next)) undoResults.delete(key);
+    else if (pendingUndo(tables[key]) || action==='undo' || action==='answerUndo') undoResults.set(key,request);
+    const undone=action==='undo' || request?.status==='accepted';
+    if (undone && drafts[key] && drafts[key].id===tables[key]?.id) drafts[key].id=next.id;
     tables[key]={...next,kind:key};
     if (key!==kind || !state) return;
     const prev = state;
-    if (prev.rev===next.rev && prev.id===next.id && prev.modelEnabled===next.modelEnabled && prev.name===next.name) {
+    if (prev.rev===next.rev && prev.id===next.id && prev.modelEnabled===next.modelEnabled && prev.name===next.name &&
+        prev.undoRequest?.requestId===request?.requestId && prev.undoRequest?.status===request?.status && prev.undoRequest?.text===next.undoRequest?.text) {
       state=tables[key];
       updateOptions();
       return;
@@ -5393,17 +5563,17 @@ return { panels: { chess: { async mount(ctx) {
     if (next.id!==prev.id || next.status!==prev.status || next.moves.length!==prev.moves.length) {
       selected=''; confirming=''; promote.hidden=true; grid.inert=false;
     }
-    if (next.id!==prev.id && action!=='undo') {
+    if (next.id!==prev.id && !undone) {
       first=next.first;
       reversed=false;
       input.value='';
     }
-    if (action==='undo') first=next.first;
+    if (undone) first=next.first;
     state=tables[key];
     render(prev,action==='chat');
   }
   async function act(action,data={}) {
-    if (busy || disposed || !state) return;
+    if (busy || disposed || !state || (pendingUndo(state) && action!=='exit' && action!=='answerUndo')) return;
     if (ctx.root.querySelector('.fcall-mini')) {
       note.textContent='棋局已保留，挂断后可以接着下。';
       return;
@@ -5421,7 +5591,8 @@ return { panels: { chess: { async mount(ctx) {
       apply(kind,result,action);
     } catch {
       if (disposed) return;
-      note.textContent='操作未完成，请检查棋局是否更新，或其他互动是否仍在进行。';
+      if (action==='undo' || action==='answerUndo') toastUndo({status:'failed',text:'未能确认申请状态，请等棋局刷新后再试。'});
+      else note.textContent='操作未完成，请检查棋局是否更新，或其他互动是否仍在进行。';
       lastPoll=0;
     } finally {
       busy=false;
@@ -5460,7 +5631,7 @@ return { panels: { chess: { async mount(ctx) {
   }
   form.addEventListener('submit',event=>{
     event.preventDefault();
-    if (input.value.trim()) void act('chat',{text:input.value});
+    if (input.value.trim()) void act('chat',{text:input.value,ply:state.moves.length});
   });
   input.addEventListener('keydown',event=>{
     if (event.key==='Enter' && !event.shiftKey && !event.isComposing) {
@@ -5470,11 +5641,15 @@ return { panels: { chess: { async mount(ctx) {
   });
   await poll();
   ctx.interval(()=>{
-    const delay=!state || state.turn==='assistant' || Date.now()<waitUntil ? 1500 : state.status==='playing' ? 6000 : 15000;
-    if (Date.now()-lastPoll<delay || doc.hidden) return;
-    lastPoll=Date.now();
+    const delay=!state || state.turn==='assistant' || Object.values(tables).some(pendingUndo) || Date.now()<waitUntil
+      ? 1500 : state.status==='playing' ? 6000 : 15000;
+    if (disposed || doc.hidden) return;
+    const now=Date.now();
+    if (state) tickMoveClock(now);
+    if (now-lastPoll<delay) return;
+    lastPoll=now;
     return poll();
-  },1500);
+  },500);
 } } } };
 
 })();

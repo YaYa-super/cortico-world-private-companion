@@ -202,6 +202,53 @@ test('悔一轮保留鱼鱼先手，重下相同手数也会拦截旧应手和�
   assert.deepEqual(ui('undo')!.moves, undone.moves);
 });
 
+test('同意角色悔棋仅撤回她亲手走的一步和玩家应手，可回到角色先手的空棋盘', t => {
+  const { room, ui, fish, dir } = game(t);
+  const undo = () => ui('undo',{ by:'assistant' })!;
+  const initial = ui('start',{first:'assistant',hard:true})!;
+  fish('move',{at:'H8',text:'试试中心'});
+  ui('move',{at:'H9'});
+  ui('chat',{text:'我在这'});
+  const after=undo();
+  assert.equal(after.turn,'assistant');
+  assert.equal(after.hard,true);
+  assert.notEqual(after.id,initial.id);
+  assert.deepEqual(after.moves,[]);
+  assert.deepEqual(after.chat.map(c=>c.ply),[-1,-1]);
+  assert.deepEqual(new GomokuRoom(dir).snapshot(),after);
+  assert.equal(room.takePrompt(),null);
+  assert.match(fish('move',{at:'I9',gameId:initial.id}),/过期/);
+  ui('computer');
+  assert.throws(undo,/不能撤回/);
+  const reply=ui('move',{at:'A1'});
+  assert.throws(undo,/不能撤回/);
+  assert.deepEqual(room.snapshot(),reply);
+});
+
+test('玩家还没应手便同意角色悔棋，只撤回 G4，不撤玩家 F6，先手第一步也能撤回', t => {
+  const { room, ui, fish, dir } = game(t);
+  for (const first of ['assistant','player']) {
+    ui('start',{ first,hard:true });
+    if (first==='player') ui('move',{ at:'F6' });
+    const before=room.snapshot();
+    fish('move',{ at:'G4', text:'试试这里' });
+    ui('chat',{ text:'想悔棋吗' });
+    assert.equal(room.snapshot().turn,'player');
+    assert.doesNotMatch(room.takePrompt()!,/只能聊天/);
+    assert.doesNotMatch(fish('get'),/只能聊天/);
+    if (first==='assistant') assert.throws(()=>ui('undo'),/暂无/);
+    const after=ui('undo',{by:'assistant'})!;
+    assert.equal(after.turn,'assistant');
+    assert.equal(after.hard,true);
+    assert.notEqual(after.id,before.id);
+    assert.deepEqual(after.moves,before.moves);
+    assert.deepEqual(after.chat.map(c=>c.ply),[-1,-1]);
+    assert.deepEqual(new GomokuRoom(dir).snapshot(),after);
+    assert.match(fish('move',{at:'G5',gameId:before.id}),/过期/);
+    ui('exit');
+  }
+});
+
 test('普通终局能撤回胜着并复原胜线，认输后保留棋盘且不能悔棋', t => {
   const { dir, ui, fish, room } = game(t);
   assert.throws(() => ui('resign'), /没有/);
@@ -213,6 +260,7 @@ test('普通终局能撤回胜着并复原胜线，认输后保留棋盘且不�
   const won = ui('move', { at:'A5' })!;
   assert.equal(won.canUndo, true);
   assert.equal(won.line.length, 5);
+  assert.throws(() => ui('undo',{by:'assistant'}),/不能撤回/);
   assert.throws(() => ui('resign'), /没有/);
   const rollback = ui('undo')!;
   assert.equal(rollback.moves.length, 8);

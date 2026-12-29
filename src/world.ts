@@ -50,8 +50,10 @@ import { openDeepSeekLightCall, openLightCall } from './call-light.ts';
 import { builtinPetModel, PetLook } from './call-pet.ts';
 import { GomokuRoom } from './gomoku.ts';
 import { ChessTables } from './chess.ts';
-import { chooseHardMove, type GameKind, type MoveInput } from './chess-thinking.ts';
-import { ChessTurns } from './chess-turns.ts';
+import { chooseHardMove, undoReflection, type GameKind, type MoveInput } from './chess-thinking.ts';
+import { ChessTurns, undoChatKey } from './chess-turns.ts';
+import { ChessDialogue, replyAtBoard, type ChatInput, type Board as ChessBoard } from './chess-dialogue.ts';
+import { decideUndo, type UndoInput } from './chess-undo.ts';
 import { VisionRuntime, type VisionProfile } from './channels/vision-runtime.ts';
 import { collectLine, readBurnedSubtitles, type Subtitle } from './channels/bili-ocr.ts';
 import { BiliReadClient, SubtitleMismatch, type BiliInfo } from './channels/bili.ts';
@@ -71,6 +73,7 @@ import {
 } from './store.ts';
 import { WorkShelf } from './works.ts';
 import { SelfieAlbum } from './selfies.ts';
+import { drawWithCodex, generateSelfie } from './selfie-image.ts';
 import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts, startOfLocalDayMs, threadDueMs } from './time.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
@@ -169,6 +172,10 @@ export class CompanionWorld implements World {
   private speechJobs = new Map<string, Promise<Subtitle[]>>();
   private visionRuntime = new VisionRuntime();
   private visionAbort = new AbortController();
+  private drawImage = drawWithCodex;
+  private drawCursor = 0;
+  private drawRequest: 'desktop' | {owner:string; account:string} | null = null;
+  private drawing: Promise<void> | null = null;
   private ocrJobs = new Map<string, Promise<Subtitle[]>>();
   private readonly biliLogin = new BiliLogin();
   private readonly biliLoginFile: string;
@@ -185,15 +192,51 @@ export class CompanionWorld implements World {
   private readonly chessTurns = new ChessTurns({
     available: () => this.roomsOnline() && !this.callRoom.active() && !this.togetherActive,
     board: kind => kind==='gomoku' ? this.gomoku.snapshot() : this.chess.snapshot(kind),
-    prompt: kind => kind==='gomoku' ? this.gomoku.movePrompt() : this.chess.movePrompt(kind),
+    prompt: (kind,hard) => kind==='gomoku' ? this.gomoku.movePrompt(hard) : this.chess.movePrompt(kind,hard),
     queue: (kind,key,render) => this.roomEvent(kind==='gomoku'?'companion.gomoku':'companion.chess',render,
       { companionMove:key }),
-    choose: (input,signal) => this.thinkMove(input,signal),
+    canOffer: kind=>this.chessDialogue.canOffer(kind,this.currentBoard(kind)),
+    offer: (kind,text)=>{
+      if (!this.chessDialogue.request(kind,this.currentBoard(kind),true,text)) return false;
+      this.chessTurns.cancel(kind);
+      return true;
+    },
+    choose: (input,signal,progress) => this.thinkMove(input,signal,progress),
     play: (kind,move) => {
       if (kind==='gomoku') this.assistantBoard('gomoku',move);
       else this.assistantBoard('chess',{...move,kind});
     },
-    log: (kind,ply,reason) => this.host?.log?.info?.('[companion] 棋室走棋', { kind, ply, reason }),
+    log: entry => this.host?.log?.info?.('[companion] 棋室走棋', entry),
+  });
+  private readonly chessDialogue = new ChessDialogue({
+    available: () => this.roomsOnline() && !this.callRoom.active() && !this.togetherActive,
+    board: kind => this.currentBoard(kind),
+    changed: () => { this.chessTurns.statusRev++; },
+    decide: (input,signal) => this.askUndo(input,signal),
+    reply: (input,signal) => this.replyToChessChat(input,signal),
+    checkMove: (kind,s) => {
+      if (!this.chessDialogue.pending(s.id)) this.chessTurns.keepAlive(kind,s);
+    },
+    chatFailure: entry => this.host?.log?.info?.('[companion] 棋室聊天', entry),
+    say: (kind,before,text) => {
+      const panel=kind==='gomoku'?'gomoku':'chess';
+      this.assistantBoard(panel,{kind,action:'chat',gameId:before.id,ply:before.moves.length,text});
+      const after=this.currentBoard(kind);
+      if (after.id!==before.id || after.rev!==before.rev+1) throw Error('棋局已更新');
+    },
+    apply: (kind,before,by) => {
+      const panel=kind==='gomoku'?'gomoku':'chess';
+      const input={kind,action:'undo',by,gameId:before.id,rev:before.rev};
+      const after=this[panel].invoke(panel,[input])!;
+      this.afterBoard(kind,gameInteraction(kind,before,after,input));
+      return after;
+    },
+    resume: (kind,before,note,separateChat) => {
+      const s=this.currentBoard(kind);
+      if (s.id!==before.id || s.rev!==before.rev || s.turn!=='assistant') return;
+      const prompt=kind==='gomoku'?this.gomoku.movePrompt(s.hard):this.chess.movePrompt(kind,s.hard);
+      if (prompt) this.chessTurns.start(kind,s,(note ? note+'\n' : '')+prompt, separateChat);
+    },
   });
   private readonly callAsr = new CallAsr();
   private callOfficialCheck?: { at:number; ready:boolean };
@@ -248,7 +291,8 @@ export class CompanionWorld implements World {
       throw error;
     }
   }
-  private readonly roomTurn = new Set<string>();
+  // 本轮已投递的房间工具，以及允许鱼鱼从聊天发起悔棋的具体局面。
+  private readonly roomTurn = new Map<string,Set<string>>();
   private lastTogetherFrame = '';
   private lastTogetherMontage = '';
   private lastTogetherMontageAt = '';
@@ -498,6 +542,7 @@ export class CompanionWorld implements World {
       if (spec.name === 'companion_screen' && !this.cfg().screenEnabled) return false;
       if (spec.name === 'companion_web' && !this.cfg().webSearchEnabled) return false;
       if (spec.name === 'companion_work' && !this.writingEnabled()) return false;
+      if (spec.name === 'companion_draw' && !this.cfg().codexImageEnabled) return false;
       if (spec.name === 'companion_selfie' && !(this.cfg().selfieEnabled && this.cfg().idleActivitiesEnabled)) return false;
       return true;
     });
@@ -546,10 +591,20 @@ export class CompanionWorld implements World {
         const panel = name === 'companion_chess' ? 'chess' : 'gomoku';
         if (args.action !== 'get') this.checkRoom(panel);
         if (args.action === 'invite' && this.gameEngaged()) return Promise.resolve('正在下棋或已有邀请，不重复邀请。');
+        if (args.action==='request_undo') {
+          const offered=args.at===undefined && this.chessTurns.offerFromTool(panel,args.gameId,args.ply,args.kind,args.text,this.roomTurn.get(name));
+          return Promise.resolve(offered ? '已向玩家提出申请。请停止操作，等待玩家答复。' : '这次不能申请悔棋。若仍轮到你，请按当前盘面正常走棋。');
+        }
+        if ((args.action==='move' || args.action==='chat') && this.chessDialogue.pending(args.gameId))
+          return Promise.resolve('正在等悔棋答复，棋盘暂停。请停止操作。');
         if ((args.action==='move' || args.action==='chat') && this.chessTurns.blocks(args.gameId,this.roomTurn.size>0))
           return Promise.resolve('本手已交给新的走棋请求，请停止操作。');
+        if (this.chessTurns.separateChat(args.gameId)) {
+          if (args.action==='chat') return Promise.resolve('聊天已有单独回应，本轮只需走棋。');
+          if (args.action==='move') args={...args,text:undefined};
+        }
         const result=this.assistantBoard(panel,args);
-        if (args.action==='move' || args.action==='chat') this.chessTurns.afterTool(args.gameId);
+        if (args.action==='move' || args.action==='chat') this.chessTurns.afterTool(args.gameId,args.action);
         return Promise.resolve(result);
       }
       case 'companion_screen':
@@ -568,6 +623,8 @@ export class CompanionWorld implements World {
         return this.toolWork(args);
       case 'companion_selfie':
         return this.toolSelfie(args);
+      case 'companion_draw':
+        return Promise.resolve(this.startDrawing(args));
       case 'companion_journal':
         return this.toolJournal(args);
       case 'companion_proactive':
@@ -790,6 +847,7 @@ export class CompanionWorld implements World {
   private dialBlock():string {
     if (!this.roomsOnline()) return '角色尚未连接，请稍后再拨。';
     if (this.togetherActive) return '正在一起看视频，请先退出一起看。';
+    if (this.chessDialogue.pending()) return '正在等悔棋答复，请稍后再拨。';
     if (this.chessTurns.thinking()) return '正在走棋，落子后就可以拨号，不用退出棋局。';
     if (this.roomTurn.has('companion_chess') || this.roomTurn.has('companion_gomoku'))
       return '正在处理棋室消息，回复结束后就可以拨号。';
@@ -818,9 +876,9 @@ export class CompanionWorld implements World {
       + (shared ? '\n先前已结束的私人互动（不要当成当前局面）：'+shared : '');
   }
 
-  private async thinkMove(input:MoveInput,signal:AbortSignal) {
+  private async thinkMove(input:MoveInput,signal:AbortSignal,progress:()=>void) {
     if (!this.host || !this.roomsOnline()) throw new Error('角色尚未连接');
-    return chooseHardMove(this.ctx.botDir,this.host,this.roomPersona(),input,signal);
+    return chooseHardMove(this.ctx.botDir,this.host,this.roomPersona(),input,signal,progress);
   }
 
   private roomEvent(type: 'companion.call' | 'companion.gomoku' | 'companion.chess',
@@ -841,39 +899,84 @@ export class CompanionWorld implements World {
       });
   }
 
-  private boardView(state:ReturnType<ChessTables['snapshot']> | ReturnType<GomokuRoom['snapshot']>) {
+  private currentBoard(kind:GameKind):ChessBoard {
+    return kind==='gomoku'?this.gomoku.snapshot():this.chess.snapshot(kind);
+  }
+
+  private async askUndo(input:UndoInput,signal:AbortSignal) {
+    if (!this.host || !this.roomsOnline()) throw Error('角色尚未连接');
+    return decideUndo(this.ctx.botDir,this.host,this.roomPersona(false),input,signal);
+  }
+
+  private async replyToChessChat(input:ChatInput,signal:AbortSignal) {
+    if (!this.host || !this.roomsOnline()) throw Error('角色尚未连接');
+    return replyAtBoard(this.ctx.botDir,this.host,this.roomPersona(false),input,signal);
+  }
+
+  private boardView(state:ChessBoard) {
     const kind:GameKind='kind' in state ? state.kind : 'gomoku';
     return { ...state, kind, name:this.cfg().displayName || '大肥鱼', modelEnabled:this.roomsOnline(),
-      ...this.chessTurns.view(kind,state) };
+      ...this.chessTurns.view(kind,state), ...this.chessDialogue.view(kind,state.id) };
   }
 
   private async gamePanel(panel: 'gomoku' | 'chess', method: string, args: unknown[]) {
     const input = (args[0] ?? {}) as Record<string, unknown>;
     if (input.action !== 'get' && input.action !== 'exit') this.checkRoom(panel);
     const game = this[panel];
-    if (input.action==='ask') {
-      const current = game.invoke(method,[{...input,action:'get',rev:undefined}]);
-      if (current && current.id===input.gameId && current.rev===input.rev &&
-          this.chessTurns.waiting('kind' in current ? current.kind : 'gomoku',current)) return this.boardView(current);
+    const before = input.action==='get' ? null : game.invoke(method,[{...input,action:'get',rev:undefined}]);
+    if (before) {
+      const kind:GameKind='kind' in before ? before.kind : 'gomoku';
+      const same=input.gameId===before.id && input.rev===before.rev;
+      if (input.action==='answerUndo') {
+        if (!same) throw Error('棋局已更新');
+        this.chessDialogue.answer(kind,before.id,input.requestId,input.agree);
+        return this.boardView(this.currentBoard(kind));
+      }
+      if (this.chessDialogue.pending(before.id) && input.action!=='exit') {
+        if (same && input.action==='undo') return this.boardView(before);
+        throw Error('正在等待悔棋答复');
+      }
+      if (input.action==='undo') {
+        if (!same || !before.canUndo) throw Error('局面已变更或暂无可以悔的棋');
+        if (!this.roomsOnline()) throw Error('角色暂时不在线，无法申请悔棋');
+        const resume=!!this.chessTurns.waiting(kind,before);
+        this.chessTurns.cancel(kind);
+        this.chessDialogue.request(kind,before,resume);
+        return this.boardView(before);
+      }
+      if (input.action==='ask' && same && this.chessTurns.waiting(kind,before)) return this.boardView(before);
+      // 刚好撞上对方落子时，允许这句聊天接在新棋谱后。悔棋会换编号，不能跨局。
+      if (input.action==='chat' && before.id===input.gameId && input.rev===before.rev-1 &&
+          input.ply===before.moves.length-1 && before.moves.at(-1)?.by==='assistant' && before.turn!=='assistant')
+        args=[{...input,rev:before.rev}];
     }
-    const before = input.action === 'get' ? null : game.invoke(method,[{...input,action:'get',rev:undefined}]);
     const state = game.invoke(method, args);
     if (!state) return null;
     if (input.action !== 'get') {
       const kind:GameKind='kind' in state ? state.kind : 'gomoku';
       if (before) this.afterBoard(kind,gameInteraction(kind,before,state,input));
       const prompt = game.takePrompt();
+      if (before && input.action==='chat' && state.turn==='assistant') {
+        if (this.roomsOnline()) this.chessDialogue.chat(kind,state);
+        return this.boardView(state);
+      }
+      this.chessDialogue.clear(kind);
       this.chessTurns.cancel(kind);
       if (prompt && this.roomsOnline()) {
         if (state.status==='playing' && state.turn==='assistant') this.chessTurns.start(kind,state,prompt);
         else {
           // 轮到玩家时的聊天和终局感想仍留在主会话，无需启动困难推理或恢复。
           const callRev=this.callRoom.revision;
+          const canOffer=input.action==='chat' && state.turn==='player' && this.chessDialogue.canOffer(kind,state);
+          const hint=canOffer ? '\n本手允许申请悔棋。你刚走了 '+state.moves.at(-1)!.at+
+            '，玩家还没应手。'+undoReflection+
+            '申请就用 request_undo，附上 gameId、ply 和理由 text。玩家同意后只撤回你刚走的这一步。'+
+            '不申请就用 chat 回应玩家。二选一，提交即停。' : '';
           this.roomEvent(panel === 'chess' ? 'companion.chess' : 'companion.gomoku', () => {
-            if (this.callRoom.active() || this.callRoom.revision!==callRev) return null;
+            if (this.callRoom.active() || this.callRoom.revision!==callRev || this.chessDialogue.pending(state.id)) return null;
             const current = kind==='gomoku' ? this.gomoku.snapshot() : this.chess.snapshot(kind);
-            return current.id===state.id && current.rev===state.rev ? {text:prompt} : null;
-          });
+            return current.id===state.id && current.rev===state.rev ? {text:prompt+hint} : null;
+          },canOffer ? {companionUndoChat:undoChatKey(kind,state)} : undefined);
         }
       }
     }
@@ -1594,10 +1697,13 @@ export class CompanionWorld implements World {
   }
 
   async start(host: WorldHost): Promise<void> {
+    this.chessDialogue.close();
     this.chessTurns.close();
     this.host = host;
     this.expressions.reset(host.store);
     this.groups.reset(host.store);
+    this.drawCursor = host.store?.latestCursor?.() ?? 0;
+    this.drawRequest = null;
     this.roomTurn.clear();
     this.lastUserCursor = null;
     this.lastUserAt = null;
@@ -1639,12 +1745,14 @@ export class CompanionWorld implements World {
   }
 
   async stop(): Promise<void> {
+    this.chessDialogue.close();
     this.chessTurns.close();
     this.callRoom.close();
     this.stopTogetherObserver();
     this.biliLogin.cancel();
     this.stopped = true;
     this.visionAbort.abort();
+    await this.drawing;
     this.photoReview = null;
     await this.visionRuntime.stop();
     await Promise.allSettled(this.speechJobs.values());
@@ -1665,6 +1773,27 @@ export class CompanionWorld implements World {
   }
 
   onRunPhase(phase: RunPhase): void {
+    if (phase.state === 'idle' || phase.state === 'handoff') this.drawRequest = null;
+    if (phase.state === 'delivering' && this.cfg().codexImageEnabled) {
+      this.drawRequest = null;
+      try {
+        const store = this.host?.store;
+        const from = this.drawCursor;
+        this.drawCursor = store?.latestCursor() ?? 0;
+        if (store && from < this.drawCursor && this.drawCursor - from <= 256) {
+          const incoming = store.range({fromCursor:from+1,toCursor:this.drawCursor,origin:'external'})
+            .filter(e => e.contextDelivery !== 'archive-only' && isHumanEvent(e));
+          if (incoming.length && incoming.every(e => e.source === 'desktop-pet')) this.drawRequest = 'desktop';
+          else if (incoming.length) {
+            const target = {owner:String(this.cfg().companionOwnerQq || '').trim(), account:this.selfieAccount()};
+            if (this.canReplyDrawing(target) && incoming.every(e =>
+              e.source === 'qq' && e.type === 'qq.message' && e.senderKey === target.owner &&
+              e.meta?.messageType === 'private' && !e.meta.groupId && e.meta.userId === target.owner &&
+              e.meta.companionPrivateAccount === target.account)) this.drawRequest = target;
+          }
+        }
+      } catch { /* 缺少事件来源时不允许消费生图额度 */ }
+    }
     if (this.ctx.cfg.qqChannelEnabled || this.inGroupTurn() || this.roomTurn.size) this.groups.phase(phase, this.host?.store);
     if (phase.state === 'idle' || phase.state === 'handoff') this.roomTurn.clear();
     this.expressions.phase(phase, this.host?.store, this.ctx.cfg);
@@ -1705,7 +1834,10 @@ export class CompanionWorld implements World {
       if (outcome === 'delivered' && event.source === this.id && event.contextDelivery !== 'archive-only'
         && (event.type === 'companion.call' || event.type === 'companion.gomoku' || event.type === 'companion.chess')) {
         this.groups.privateRoomDelivered();
-        this.roomTurn.add(event.type.replace('.', '_'));
+        const name=event.type.replace('.', '_');
+        const chats=this.roomTurn.get(name) ?? new Set<string>();
+        if (typeof event.meta?.companionUndoChat==='string') chats.add(event.meta.companionUndoChat);
+        this.roomTurn.set(name,chats);
       }
       if (event.source !== this.id || event.meta?.companionGroupId == null) continue;
       this.groups.settled(event.meta.companionGroupId, outcome === 'delivered' && event.contextDelivery !== 'archive-only',
@@ -1758,6 +1890,7 @@ export class CompanionWorld implements World {
 
   /** 一轮对话结束：先结算 proactive 回执，再记“刚说过话”。 */
   onTurnEnded(context?: { kind: 'response-incomplete'; incompleteReason?:string|null }): void {
+    this.drawRequest = null;
     this.groups.end();
     this.roomTurn.clear();
     this.chessTurns.finish(context);
@@ -3607,6 +3740,7 @@ export class CompanionWorld implements World {
         text,
         meta: {
           kind: 'qq.message', messageType: message.messageType, groupId: message.groupId,
+          ...(!group && this.cfg().codexImageEnabled ? { companionPrivateAccount: message.selfId || selfId } : {}),
           ...(bindGroup ? { companionGroupId: message.groupId, companionGroupAccount: selfId } : {}),
           userId: message.userId, messageId: message.messageId, imageKeys: message.imageKeys,
           quote: message.quote,
@@ -4435,6 +4569,70 @@ export class CompanionWorld implements World {
         origin: 'external', senderKey: 'companion.self', text, meta: { opportunity: offer.id } }, { trigger: 'debounce' });
       if (event.contextDelivery && event.contextDelivery !== 'deliver') this.idleOpportunity = null;
     } finally { this.preparingIdle = false; }
+  }
+
+  private canReplyDrawing({owner,account}: {owner:string; account:string}) {
+    return /^[1-9]\d{4,11}$/.test(owner) && /^[1-9]\d{4,11}$/.test(account) && owner !== account &&
+      owner === String(this.cfg().companionOwnerQq || '').trim() && account === this.selfieAccount();
+  }
+
+  private startDrawing(args: Record<string,unknown>) {
+    const cfg = this.cfg();
+    const request = this.drawRequest;
+    if (!cfg.codexImageEnabled || !request || !this.host || this.stopped ||
+        (request !== 'desktop' && !this.canReplyDrawing(request)))
+      return '仅限桌宠或已配置的主人 QQ 私聊，本轮最多一张。未启动，不要重试。';
+    if (this.drawing) return '上一张还在画，请等待完成通知。';
+    const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+    const selfie = args.kind === 'selfie';
+    if ((!selfie && args.kind !== 'drawing') || !prompt || prompt.length > (selfie ? 160 : 1200))
+      return '请检查绘画类型和画面描述长度。';
+    this.drawRequest = null;
+    const signal = this.visionAbort.signal;
+    const image = selfie ? generateSelfie({
+      codex:true, baseUrl:'', model:'', apiKey:'', referencePath:cfg.selfieReferencePath || '',
+      outfit:cfg.selfieOutfit || this.petLook.current(), scene:prompt, activity:'按请求拍照',
+    },signal) : this.drawImage(prompt,signal);
+    this.drawing = image.then(async ({bytes,mime}) => {
+      if (signal.aborted || !this.cfg().codexImageEnabled) return;
+      const name = 'coo-' + randomUUID() + '.' + mime.split('/')[1];
+      const dir = join(this.dataDir, 'drawings');
+      try {
+        ensureDir(dir);
+        writeFileSync(join(dir,name),bytes,{flag:'wx',mode:0o600});
+      } catch { this.host?.log.warn('[companion] 未能另存画作，仍尝试投递'); }
+      if (request !== 'desktop') {
+        if (!this.canReplyDrawing(request)) {
+          this.mind('error','QQ 生图完成，但通道或账号已变化，未发送');
+          return;
+        }
+        try {
+          const reply = await this.oneBot.call('send_private_msg', {
+            user_id:request.owner, message:[{type:'image',data:{file:'base64://'+Buffer.from(bytes).toString('base64')}}],
+          },30_000) as {status?:string; retcode?:number; data?:{message_id?:unknown}};
+          if (reply?.status === 'ok' && reply.retcode === 0 && /^-?\d+$/.test(String(reply.data?.message_id))) {
+            this.mind('trigger','按请求生成的图片已回复主人 QQ 私聊');
+            return;
+          }
+        } catch { /* 超时也可能已送达，不重发 */ }
+        this.mind('error','QQ 生图完成，发送失败或回执不明，不重发');
+        return;
+      }
+      await this.push('companion.drawing',
+        '桌宠用户要的' + (selfie ? '自拍' : '画') + '已完成。请现在调用 pet_say，将下方 [blob …] 的句柄放入 images 数组，直接在桌宠对话页展示。不要发到 QQ 或其他渠道，不要再次生图。',
+        'flush', [{bytes,mime,name,fallbackText:'[画作已完成，使用本附件句柄在桌宠对话页展示]'}]);
+    }).catch(async () => {
+      if (signal.aborted || !this.cfg().codexImageEnabled) return;
+      if (request !== 'desktop') {
+        this.mind('error','QQ 请求的图片未能生成，不自动重试');
+        if (this.canReplyDrawing(request))
+          await this.oneBot.sendPrivate(request.owner,'这次没画出来，请检查 Codex 登录、额度和参考图。').catch(() => {});
+        return;
+      }
+      await this.push('companion.drawing','本次绘画失败。仅在桌宠私聊简短告知用户，请检查 Codex 登录、网络、额度和参考图。不要重试。','flush');
+    }).finally(() => { this.drawing = null; });
+    if (request !== 'desktop') return '已在后台开始生成，完成后会自动回复原 QQ 私聊。无需转发、轮询或再次生成。';
+    return '已在后台开始生成。可以简单告诉对方正在画，然后结束本轮。完成时会收到附件，不要轮询或再生成。';
   }
 
   private async selfieKey(input?: unknown) {

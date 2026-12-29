@@ -2,8 +2,10 @@ import { constants, lstatSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { extname, isAbsolute, join, parse, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { codexImage, codexReady } from './codex-image.ts';
 
 export type SelfieRequest = {
+  codex?: boolean;
   baseUrl: string;
   model: string;
   apiKey: string;
@@ -19,12 +21,16 @@ const MAX_BASE64 = Math.ceil(MAX_BYTES / 3) * 4;
 const MAX_RESPONSE = MAX_BASE64 + 128 * 1024;
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const BAD_IMAGE = '自拍参考图须为不超过 8 MiB 的本地 PNG、JPEG 或 WebP 图片，请填写绝对路径或留空使用角色图标';
-type Setup = Pick<SelfieRequest, 'baseUrl' | 'model' | 'referencePath'>;
+type Setup = Pick<SelfieRequest, 'baseUrl' | 'model' | 'referencePath' | 'codex'>;
 
 // 只有本地编写的错误可返回给调用方。网络、路径、响应正文和取消原因可能包含隐私。
 class SelfieError extends Error {}
 
 function checkSetup(opts: Setup, apiKey?: string) {
+  if (opts.codex) {
+    if (!codexReady()) throw new SelfieError('请先安装 Windows 版 Codex 并登录');
+    return {url:null, model:'', path:referencePath(opts)};
+  }
   const raw = opts.baseUrl.trim();
   const url = URL.canParse(raw) ? new URL(raw) : null;
   if (!url || !/^https?:\/\//i.test(raw) || /[\\?#\s]/.test(raw) || url.username || url.password ||
@@ -38,6 +44,10 @@ function checkSetup(opts: Setup, apiKey?: string) {
     throw new SelfieError('请配置自拍生图接口密钥');
   }
 
+  return {url, model, path:referencePath(opts)};
+}
+
+function referencePath(opts: Setup) {
   const custom = opts.referencePath.trim();
   const path = custom || DEFAULT_IMAGE;
   const root = parse(path).root;
@@ -63,7 +73,7 @@ function checkSetup(opts: Setup, apiKey?: string) {
   } catch {
     throw new SelfieError(BAD_IMAGE);
   }
-  return { url, model, path: current };
+  return current;
 }
 
 export function selfieSetupReason(opts: Setup, apiKey?: string): string {
@@ -144,8 +154,17 @@ async function readImage(response: Response) {
   return { bytes, mime };
 }
 
+export async function drawWithCodex(prompt: string, signal: AbortSignal, reference?: {blob: Blob; ext: string}) {
+  try {
+    const bytes = await codexImage(prompt, AbortSignal.any([signal, AbortSignal.timeout(300_000)]), reference);
+    const mime = imageMime(bytes);
+    if (mime) return {bytes,mime};
+  } catch { /* 不暴露 CLI 输出、提示词或路径 */ }
+  throw new SelfieError('Codex 未返回有效图片，请检查桌面版登录、网络和可用额度。');
+}
+
 export async function generateSelfie(opts: SelfieRequest, signal?: AbortSignal): Promise<{ bytes: Buffer; mime: string }> {
-  const timeout = AbortSignal.timeout(120_000);
+  const timeout = AbortSignal.timeout(opts.codex ? 300_000 : 120_000);
   const abort = signal ? AbortSignal.any([timeout, signal]) : timeout;
   try {
     abort.throwIfAborted();
@@ -153,6 +172,7 @@ export async function generateSelfie(opts: SelfieRequest, signal?: AbortSignal):
     const { url, model, path } = checkSetup(opts, key);
     const { blob, ext } = await referenceImage(path);
     abort.throwIfAborted();
+    if (!url) return await drawWithCodex(selfiePrompt(opts), abort, {blob,ext});
     const form = new FormData();
     form.append('model', model);
     form.append('prompt', selfiePrompt(opts));

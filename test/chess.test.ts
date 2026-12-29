@@ -33,6 +33,57 @@ function onTable(tables: ChessTables, kind: Kind, action: string, extra = {}) {
 }
 
 for (const kind of ['chess','xiangqi'] as const) {
+  test(kind+' 同意角色悔棋后重建原盘面，不能替电脑申请', t => {
+    const { room, ui, bot, state, dir } = setup(t);
+    ui('start',{ kind, first:'player', hard:true });
+    const undo = () => ui('undo',{ by:'assistant' });
+    const initial = ui('move',{ at:kind==='chess' ? 'e2e4' : 'b2e2' });
+    assert.throws(undo,/不能撤回/);
+    bot('move',{ at:initial.legal[0], text:'我走这里' });
+    ui('move',{ at:state().legal[0] });
+    const before = ui('chat',{ text:'我跟上了' });
+    const after = undo();
+    assert.equal(after.turn,'assistant');
+    assert.equal(after.hard,true);
+    assert.notEqual(after.id,before.id);
+    assert.deepEqual(after.moves,initial.moves);
+    assert.deepEqual(after.board,initial.board);
+    assert.deepEqual(after.legal,initial.legal);
+    assert.deepEqual(after.chat.map(c=>c.ply),[-1,-1]);
+    assert.deepEqual(new ChessRoom(dir).snapshot(),after);
+    assert.equal(room.takePrompt(),null);
+    assert.match(bot('move',{gameId:before.id,at:'#1'}),/未执行/);
+    ui('computer');
+    assert.throws(undo,/不能撤回/);
+    const reply=ui('move',{ at:state().legal[0] });
+    assert.throws(undo,/不能撤回/);
+    assert.deepEqual(state(),reply);
+  });
+
+  test(kind+' 轮到玩家时同意角色悔棋只退角色刚走的一手，包含角色先手开局', t => {
+    const { room, ui, bot, state, dir } = setup(t);
+    for (const first of ['assistant','player']) {
+      ui('start',{ kind, first });
+      if (first==='player') ui('move',{ at:kind==='chess' ? 'e2e4' : 'b2e2' });
+      const before=state();
+      bot('move',{ at:'#1', text:'我走这里' });
+      ui('chat',{ text:'想悔棋吗' });
+      assert.equal(state().turn,'player');
+      assert.doesNotMatch(room.takePrompt()!,/只能 chat/);
+      assert.doesNotMatch(bot('get'),/只能 chat/);
+      if (first==='assistant') assert.throws(()=>ui('undo'),/暂无/);
+      const after=ui('undo',{ by:'assistant' });
+      assert.equal(after.turn,'assistant');
+      assert.notEqual(after.id,before.id);
+      assert.deepEqual(after.moves,before.moves);
+      assert.deepEqual(after.board,before.board);
+      assert.deepEqual(after.legal,before.legal);
+      assert.deepEqual(after.chat.map(c=>c.ply),[-1,-1]);
+      assert.deepEqual(new ChessRoom(dir).snapshot(),after);
+      ui('exit');
+    }
+  });
+
   test(kind+' 难度按盘切换并持久化，续接提示只读且参数可直接落子', t => {
     const { dir } = setup(t);
     const tables = new ChessTables(dir);

@@ -1,5 +1,6 @@
 import type { ChessTables } from './chess.ts';
 import type { GameKind } from './chess-thinking.ts';
+import { assistantUndoIndex } from './chess-undo-index.ts';
 import type { GomokuRoom } from './gomoku.ts';
 
 type Board = ReturnType<ChessTables['snapshot']> | ReturnType<GomokuRoom['snapshot']>;
@@ -31,7 +32,9 @@ export function gameInteraction(kind: GameKind, before: Board, after: Board,
   // 开局（包括接受邀请）和悔棋都会换编号；旧局的聊天、胜负不能跨到新编号。
   if (before.id !== after.id) {
     const start = action === 'start' && before.status !== 'playing' && !after.moves.length;
-    const undo = action === 'undo' && before.canUndo && before.moves.length > after.moves.length;
+    const undo = action === 'undo' && (userAction?.by === 'assistant'
+      ? assistantUndoIndex(before) === after.moves.length
+      : before.canUndo && before.moves.length > after.moves.length);
     return { active: after.status === 'playing' && (start || undo) };
   }
 
