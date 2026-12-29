@@ -64,7 +64,7 @@ const EVENTS: EventDescribe[] = [
   {
     type: 'qq.message',
     description: {
-      zh: 'QQ 私聊或群聊消息。群里直接提及、引用自己的消息优先，面向全群的求助有冷却。',
+      zh: 'QQ 私聊或群聊消息。群里直接提及、引用自己的消息优先。群聊旁听默认关闭，主动接话单独限频。',
       en: 'QQ messages. Direct mentions and replies take priority over group requests.',
     },
     trigger: 'flush',

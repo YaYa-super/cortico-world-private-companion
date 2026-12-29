@@ -16,7 +16,7 @@ import type {
   BlobInput, OutputTap, RunPhase, ToolDef, ToolOutcome, World, WorldHost, WorldWebUiDecl,
 } from 'cortico/core/types.ts';
 import type { WorldContext } from 'cortico/world.ts';
-import { COMPANION_CONFIG_GROUPS, type CompanionConfig } from './config.ts';
+import { COMPANION_CONFIG_GROUPS, validateQqGroupListenSettings, type CompanionConfig } from './config.ts';
 import {
   advance, agendaLine, createInitialState, currentItem, generateAgenda, isSleeping, moodLabel,
   upcomingItem, type AgendaItem, type CompanionState, type PendingTrigger,
@@ -36,7 +36,9 @@ import { ExpressionBook } from './expressions.ts';
 import { isGroupEvent, isHumanEvent, scopeOfEvent } from './event-filter.ts';
 import { beginRest, noteSleepInteraction } from './sleep-debt.ts';
 import type { MediaRecord } from './channels/media-store.ts';
-import { OneBotChannel } from './channels/onebot.ts';
+import { GroupListener } from './group-listen.ts';
+import { considerGroup } from './group-listen-model.ts';
+import { OneBotChannel, type OneBotMessage } from './channels/onebot.ts';
 import { GroupChat } from './group-chat.ts';
 import { BILI_READONLY_DESIGN } from './channels/bili-read.ts';
 import { BiliLogin } from './channels/bili-login.ts';
@@ -167,6 +169,7 @@ export class CompanionWorld implements World {
   private readonly mindLog: MindLog;
   private readonly oneBot: OneBotChannel;
   private readonly groups = new GroupChat();
+  private readonly groupListener: GroupListener;
   private bili: BiliReadClient;
   private mediaQueue: Promise<void> = Promise.resolve();
   private speechJobs = new Map<string, Promise<Subtitle[]>>();
@@ -400,6 +403,32 @@ export class CompanionWorld implements World {
       getToken: () => ctx.secret?.('COMPANION_ONEBOT_TOKEN') ?? '',
       setToken: token => ctx.storeSecret('COMPANION_ONEBOT_TOKEN', token),
     });
+    this.groupListener = new GroupListener({
+      file: join(this.dataDir, 'qq', 'group-activity.json'),
+      cfg: () => this.cfg(),
+      tz: () => this.tz(),
+      resting: () => this.state.sleeping || Date.parse(this.state.restUntil) > Date.now(),
+      session: (groupId, account) => {
+        const status = this.oneBot.status();
+        return !this.stopped && this.host && status.state === 'online' && status.selfId === account
+          && this.oneBot.accepts({ messageType: 'group', groupId, userId: '' })
+          ? status.connectedAt || '' : '';
+      },
+      decide: (input, signal) => {
+        if (!this.host) throw Error('群聊已停止');
+        return considerGroup(this.ctx.botDir, this.host, input, signal);
+      },
+      send: async (group, text) => {
+        // 只发固定目标的纯文字段。群消息不经过主人主动联系的工具回执。
+        const receipt = await this.oneBot.call('send_group_msg', {
+          group_id: group, message: [{ type: 'text', data: { text } }],
+        }) as { status?: string; retcode?: number; data?: { message_id?: number | string } };
+        if (receipt?.status !== 'ok' || Number(receipt.retcode) !== 0 ||
+            !/^-?\d+$/.test(String(receipt.data?.message_id))) throw Error('群消息未确认');
+      },
+      note: (event, summary, count) => this.mind(event === 'error' ? 'error' : 'action',
+        summary, { kind: 'qq-group', ...(count && { parts: count }) }),
+    });
     this.biliLoginFile = join(this.dataDir, 'bili', 'cookies.json');
     const biliCookie = this.cfg().biliCookieFile;
     this.bili = biliCookie ? new BiliReadClient({ cookieFile: biliCookie }) : new BiliReadClient({
@@ -413,6 +442,7 @@ export class CompanionWorld implements World {
       getKey: () => ctx.secret?.('COMPANION_DEEPSEEK_API_KEY') ?? '',
     });
     this.biliOwnerUid = String(this.cfg().biliOwnerUid || '').trim();
+    this.oneBot.onGroupAddressed = m => this.groupListener.addressed(m.selfId!, m.groupId);
     this.oneBot.onMessage = (message) => this.handleQqMessage(message);
     this.oneBot.loadConfig();
     this.memoryStore = new MemoryStore(join(this.dataDir, 'memory'), undefined, { lock: true });
@@ -451,6 +481,8 @@ export class CompanionWorld implements World {
           this.reconcilePendingTopic();
         }
       }
+      // 旧版公开求助不再占用私聊候选，重启后也不补发过期群消息。
+      if (this.state.pendingTrigger?.source === 'qq') this.state.pendingTrigger = null;
       if (this.state.pendingTrigger?.key.startsWith('bili:watch:')) this.state.pendingTrigger = null;
       this.profiles = readJson<ProfileMap>(join(this.dataDir, PROFILES_FILE), {});
     } catch {
@@ -1122,7 +1154,10 @@ export class CompanionWorld implements World {
             }
           }
           if (!count) return { saved: 0 };
+          const issue = validateQqGroupListenSettings(patch);
+          if (issue) throw Error(issue);
           this.ctx.persist(patch);
+          if (Object.keys(patch).some(k => k.startsWith('qqGroupListen') || k === 'qqChannelEnabled')) this.groupListener.reset();
           if (this.cfg().selfieEnabled || this.selfies.hasPending()) this.selfies.due(new Date(), this.selfieAccount());
           return { saved: count };
         }
@@ -1174,6 +1209,7 @@ export class CompanionWorld implements World {
       recent: this.oneBot.recent(12),
       eventHistory: this.oneBot.recent(100),
       messages: this.oneBot.recentMessages(8),
+      listening: this.groupListener.summary(this.oneBot.status().selfId),
       config: { enabled: config.enabled, wsUrl: config.wsUrl, receive: config.receive, sttCommand: config.sttCommand },
       configPath: this.oneBot.configPath,
     };
@@ -1191,6 +1227,7 @@ export class CompanionWorld implements World {
       if (typeof patch.receive === 'string') next.receive = patch.receive;
       if (typeof patch.sttCommand === 'string') next.sttCommand = patch.sttCommand;
       if (typeof patch.token === 'string' && patch.token) next.token = patch.token;
+      this.groupListener.reset();
       const saved = this.oneBot.saveConfig(next);
       if (saved.enabled) {
         await this.oneBot.restart();
@@ -1201,12 +1238,14 @@ export class CompanionWorld implements World {
       return this.qqSnapshot();
     }
     if (method === 'connect') {
+      this.groupListener.reset();
       this.oneBot.saveConfig({ enabled: true });
       await this.oneBot.restart();
       await this.oneBot.waitReady();
       return this.qqSnapshot();
     }
     if (method === 'disconnect') {
+      this.groupListener.reset();
       this.oneBot.saveConfig({ enabled: false });
       await this.oneBot.stop();
       return this.qqSnapshot();
@@ -1701,6 +1740,7 @@ export class CompanionWorld implements World {
     this.chessTurns.close();
     this.host = host;
     this.expressions.reset(host.store);
+    this.groupListener.reset();
     this.groups.reset(host.store);
     this.drawCursor = host.store?.latestCursor?.() ?? 0;
     this.drawRequest = null;
@@ -1750,6 +1790,7 @@ export class CompanionWorld implements World {
     this.callRoom.close();
     this.stopTogetherObserver();
     this.biliLogin.cancel();
+    this.groupListener.reset();
     this.stopped = true;
     this.visionAbort.abort();
     await this.drawing;
@@ -1928,10 +1969,8 @@ export class CompanionWorld implements World {
     blobs?: BlobInput[],
     threadId?: string,
     watchId?: string,
-    groupId?: string,
   ): Promise<{ cursor: number; delivered: boolean } | null> {
     if (!this.host) return null;
-    if (groupId) this.groups.queued();
     try {
       const env = await this.host.pushEvent({
         type,
@@ -1941,7 +1980,6 @@ export class CompanionWorld implements World {
         text,
         ...(type === 'companion.proactive' ? { meta: {
           companionWake: this.wakeReason,
-          ...(groupId ? { companionGroupId: groupId, companionGroupAccount: this.oneBot.status().selfId } : {}),
           ...(threadId ? { companionThreadId: threadId } : {}),
           ...(watchId ? { companionWatchId: watchId } : {}),
         } } : {}),
@@ -1949,10 +1987,8 @@ export class CompanionWorld implements World {
       }, { trigger });
       const delivery = (env as { contextDelivery?: string }).contextDelivery;
       const delivered = !delivery || delivery === 'deliver';
-      if (groupId && !delivered) this.groups.discarded();
       return { cursor: env.cursor, delivered };
     } catch (error) {
-      if (groupId) this.groups.discarded();
       this.host.log.warn('[companion] 推送失败', String(error));
       this.mind('error', `推送失败：${type}`, { event: type });
       return null;
@@ -1978,6 +2014,7 @@ export class CompanionWorld implements World {
     if (wanted) {
       await this.oneBot.start(true).catch((error) => this.host?.log.warn('[companion] QQ 启动失败', String(error)));
     } else {
+      this.groupListener.reset();
       await this.oneBot.stop().catch((error) => this.host?.log.warn('[companion] QQ 停止失败', String(error)));
     }
   }
@@ -2785,7 +2822,7 @@ export class CompanionWorld implements World {
   }
 
   /** 只在原本就要唤醒时请角色复核，不额外发起模型调用。 */
-  private async pushContact(text: string, now: Date, threadId?: string, watch?: CompanionState['biliWatchReviews'][number], groupId?: string) {
+  private async pushContact(text: string, now: Date, threadId?: string, watch?: CompanionState['biliWatchReviews'][number]) {
     if (threadId) {
       const thread = this.memoryStore.openThreads(0).find(item => item.id === threadId);
       if (!thread || this.isDistantPromise(thread, now)) return null;
@@ -2796,8 +2833,7 @@ export class CompanionWorld implements World {
       }
     }
     if (watch) text += NL + `本次观看编号 ${watch.id}，视频 ${watch.bvid}。编号只供内部核对，别念给对方。`;
-    if (groupId) text += NL + '只用 qq_recent 查看当前群的公开求助。已经有人回答或话题已过就保持安静。需要回复时只用 qq_reply 回原群，别提及私聊。';
-    return this.push('companion.proactive', text, 'flush', undefined, threadId, watch?.id, groupId);
+    return this.push('companion.proactive', text, 'flush', undefined, threadId, watch?.id);
   }
 
   private settleThread(id: string, spoken: boolean, now: Date): void {
@@ -3323,16 +3359,6 @@ export class CompanionWorld implements World {
     }
     if (this.discardStaleAnniversary(p.date)) return false;
     const at = Date.parse(trigger.at);
-    const group = trigger.source === 'qq' ? /^qq:group:(\d+):(-?\d+)$/.exec(trigger.key) : null;
-    if (trigger.source === 'qq') {
-      const original = group && this.oneBot.findMessage(group[2], group[1]);
-      if (!cfg.qqChannelEnabled || !original || !this.oneBot.accepts(original) || now.getTime() - at > 5 * 60_000) {
-        this.state.pendingTrigger = null;
-        this.state.proactiveDueAt = null;
-        this.save(true);
-        return false;
-      }
-    }
     if (!watchReview && (!Number.isFinite(at) || now.getTime() - at > 2 * 3_600_000)) {
       this.state.pendingTrigger = null;
       this.state.proactiveDueAt = null;
@@ -3368,7 +3394,7 @@ export class CompanionWorld implements World {
     const lastSent = Date.parse(this.state.lastProactiveAt ?? '');
     if (Number.isFinite(lastSent) && now.getTime() - lastSent < CONTACT_GAP_MS) return false;
     const sinceTalkMs = lastUserAt ? now.getTime() - lastUserAt : null;
-    const reason = trigger.source === 'qq' ? 'QQ 群里有新消息' : trigger.reason;
+    const reason = trigger.reason;
     // 身体触发是“她自己的事”，不该被社交打扰成本拦住：低精力直接去休息。
     if (trigger.key === 'body:low-energy') {
       beginRest(this.state, now);
@@ -3471,7 +3497,7 @@ export class CompanionWorld implements World {
     });
     this.wakeReason = reason;
     if (watchReview) watchReview.offeredAt = now.toISOString();
-    const pushed = await this.pushContact(text, now, trigger.threadId, watchReview, group?.[1]);
+    const pushed = await this.pushContact(text, now, trigger.threadId, watchReview);
     if (!pushed?.delivered) {
       if (watchReview) {
         delete watchReview.offeredAt;
@@ -3648,12 +3674,7 @@ export class CompanionWorld implements World {
     });
   }
 
-  private async handleQqMessage(message: {
-    at: string; nickname: string; text: string; mentions?: string[]; messageType: 'private' | 'group';
-    selfId?: string; replyTo?: string; replyUserId?: string;
-    userId: string; groupId: string; messageId: string; imageFiles: string[]; imageKeys: string[];
-    files: string[]; voices: string[]; filePaths: string[]; voicePaths: string[]; quote: string; voiceText?: string;
-  }): Promise<void> {
+  private async handleQqMessage(message: OneBotMessage & { voiceText?: string }): Promise<void> {
     if (!this.cfg().qqChannelEnabled) return;
     const selfId = this.oneBot.status().selfId || message.selfId || '';
     if (selfId && message.userId === selfId) return;
@@ -3661,11 +3682,8 @@ export class CompanionWorld implements World {
     const route = group ? this.groups.admit(message, selfId) : 'direct';
     if (route === 'drop') return;
     const wake = route === 'direct';
-    if (this.state.pendingTrigger?.source === 'qq' && (wake ||
-      (group && message.replyTo && this.state.pendingTrigger.key === 'qq:group:' + message.groupId + ':' + message.replyTo))) {
-      this.state.pendingTrigger = null;
-      this.state.proactiveDueAt = null;
-    }
+    if (group) this.groupListener.receive(message, route, selfId);
+    if (wake && message.voiceError) this.mind('error', message.voiceError, { kind: 'stt' });
     if (wake && message.voicePaths?.length && this.cfg().qqTranscribeVoice) {
       const heard = await this.voice.transcribe(message.voicePaths[0]!);
       message.voiceText = heard.text || '';
@@ -3703,30 +3721,12 @@ export class CompanionWorld implements World {
       message.quote ? `[引用 ${message.quote}]` : '',
       imageInfo ? `（图 ${imageInfo}）` : '',
       message.filePaths?.length ? `（文件 ${message.filePaths.length}）` : '',
-      message.voicePaths?.length ? `（语音 ${message.voicePaths.length}${message.voiceText ? `，转写：${message.voiceText}` : '，未识别'}）` : '',
+      message.voicePaths?.length ? `（语音 ${message.voicePaths.length}${message.voiceText ? `，转写：${message.voiceText}` : '，未识别'}）`
+        : message.voiceError ? '（语音未能获取，未识别）' : '',
     ].filter(Boolean).join('');
     const spoken = message.text || message.voiceText || '';
     const target = group && wake ? `群号 ${message.groupId} 消息号 ${message.messageId}（只在本群回复） ` : '';
     const text = `[QQ ${kind}] ${target}${message.nickname}：${spoken || '[空消息]'}${extras}`;
-    if (route === 'question' && this.cfg().proactiveEnabled && !this.state.pendingTrigger) {
-      // 只有明确公开求助可成为弱候选。内部提示不带成员名和群聊原文。
-      const at = message.at;
-      const key = `qq:group:${message.groupId}:${message.messageId}`;
-      this.state.pendingTrigger = {
-        key,
-        reason: 'QQ 群里有新消息',
-        source: 'qq',
-        salience: 0.55,
-        at,
-      };
-      this.state.triggerSeen = Object.fromEntries(
-        Object.entries({ ...(this.state.triggerSeen ?? {}), [key]: at })
-          .filter(([, ts]) => Date.parse(ts) > Date.now() - 7 * 86_400_000)
-          .slice(-100),
-      );
-      this.state.proactiveDueAt = null;
-      this.mind('trigger', 'QQ 群里有新消息', { trigger: key, source: 'qq', salience: 0.55 });
-    }
     if (this.host) {
       // 宿主只把 source 与 World id 相同的事件通知给 onEventsSettled，群消息需随实际投递绑定目标。
       const bindGroup = group && wake;
@@ -5358,7 +5358,9 @@ public static class IdleCheck {
     try {
       const wake = this.wakeTracking;
       const result = await this.oneBot.call(action.name, params);
-      this.confirmQqSpeech(wake, onebotSendText(args));
+      if (action.name !== 'send_group_msg' && !params.group_id && params.message_type !== 'group') {
+        this.confirmQqSpeech(wake, onebotSendText(args));
+      }
       return `action ${action.name} 成功：${JSON.stringify(result).slice(0, 4000)}`;
     } catch (error) {
       return `action ${action.name} 失败：${error instanceof Error ? error.message : String(error)}`;
@@ -5368,6 +5370,7 @@ public static class IdleCheck {
   private async toolOneBotReceive(args: Record<string, unknown>): Promise<string> {
     if (typeof args.receive === 'string') {
       const receive = args.receive.trim() || 'private:*';
+      this.groupListener.reset();
       this.oneBot.saveConfig({ receive });
       return `QQ 接收策略已改为：${receive}`;
     }
@@ -5383,8 +5386,9 @@ public static class IdleCheck {
       const wake = this.wakeTracking;
       const group = this.groups.targetFor(this.oneBot.status().selfId);
       if (group === 'blocked') return '不能确认当前群，未发送。';
+      const toGroup = group || this.oneBot.findMessage(messageId)?.messageType === 'group';
       await this.oneBot.reply(messageId, text, group || undefined);
-      this.confirmQqSpeech(wake, text);
+      if (!toGroup) this.confirmQqSpeech(wake, text);
       return `已引用回复 ${messageId}。`;
     } catch (error) {
       return `回复失败：${error instanceof Error ? error.message : String(error)}`;
@@ -5421,7 +5425,7 @@ public static class IdleCheck {
     const template = this.oneBot.sttCommand();
     if (!template) {
       const local = await this.voice.transcribe(record.path);
-      if (local.error) return `本机转写失败：${local.error}`;
+      if (local.error) return `语音转写失败：${local.error}`;
       return local.text ? `转写：${local.text}` : '没有识别出文字。';
     }
     const quoted = `"${record.path.replace(/"/g, '\\"')}"`;
@@ -5644,12 +5648,12 @@ public static class IdleCheck {
         if (!wav) return '语音合成未成功，请检查 GPT-SoVITS 的语音预览。';
         if (originGroup !== this.groups.targetFor(this.oneBot.status().selfId)) return '当前群或账号已改变，语音未发送。';
         await this.oneBot.sendVoice(targetType, targetId, Buffer.from(wav, 'base64'));
-        this.confirmQqSpeech(wake, text);
+        if (targetType === 'private') this.confirmQqSpeech(wake, text);
         return `已发送语音到${targetType === 'group' ? '群' : 'QQ'} ${targetId}。`;
       }
       if (targetType === 'group') await this.oneBot.sendGroup(targetId, text);
       else await this.oneBot.sendPrivate(targetId, text);
-      this.confirmQqSpeech(wake, text);
+      if (targetType === 'private') this.confirmQqSpeech(wake, text);
       return `已发送到${targetType === 'group' ? '群' : 'QQ'} ${targetId}。`;
     } catch (error) {
       return `发送失败：${error instanceof Error ? error.message : String(error)}`;

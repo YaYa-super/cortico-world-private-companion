@@ -224,18 +224,22 @@ test('记忆查询零命中也留下可查的日志', async () => {
     event.refs.query === '没有写入过的事情' && event.refs.hits === 0));
 });
 
-test('群里明确求助生成的主动候选不包含发言人的名字或正文', async () => {
-  const w = world({ qqChannelEnabled: true }) as unknown as {
-    state: { pendingTrigger: { reason: string } };
-    handleQqMessage(message: Record<string, unknown>): Promise<void>;
-  };
+test('群里公开求助不占主人主动候选，旧的群聊候选升级后不再补发', async t => {
+  const w = world({ qqChannelEnabled: true }) as any;
+  t.after(() => w.memoryStore.close());
+  w.state.pendingTrigger = { source: 'qq', key: 'qq:group:98765:3', reason: 'QQ 群里有新消息' };
+  w.save(true);
+  w.load();
+  assert.equal(w.state.pendingTrigger, null);
+  const owner = { source: 'memory', key: 'owner:1', reason: '主人的生日' };
+  w.state.pendingTrigger = owner;
   await w.handleQqMessage({
     at: new Date().toISOString(), messageType: 'group', userId: '12345', groupId: '98765', messageId: '1',
     nickname: '群友昵称', text: '请问大家有谁了解这个情况吗？', imageKeys: [],
   });
-  assert.equal(w.state.pendingTrigger.reason, 'QQ 群里有新消息');
+  assert.equal(w.state.pendingTrigger, owner);
+  assert.doesNotMatch(JSON.stringify(w.state), /群友昵称|有谁了解/);
 });
-
 
 test('设置页只读取声明的字段，替换旧的自动配置页', async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), 'coo-settings-'));

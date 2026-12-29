@@ -93,7 +93,11 @@ export default {
         const messagesLbl = el('div', 'cpq-lbl');
         messagesLbl.append(el('b', '', '最近消息'), el('span', '', '私聊 / 群聊'));
         const messagesBox = el('div', 'cpq-list');
-        messagesCard.append(messagesLbl, messagesBox);
+        const listen = el('details', '');
+        const listenTitle = el('summary', '');
+        const listenRows = el('div', 'cpq-list');
+        listen.append(listenTitle, listenRows);
+        messagesCard.append(messagesLbl, messagesBox, listen);
 
         const eventsCard = el('div', 'cpq-card');
         const eventsLbl = el('div', 'cpq-lbl');
@@ -212,12 +216,23 @@ export default {
           accountValue.textContent = status.selfId || '未登录';
           eventValue.textContent = String(status.eventCount ?? 0);
           lastValue.textContent = fmtTime(status.lastEventAt);
+          const groups = snapshot.listening || [];
+          listen.hidden = !groups.length;
+          listenTitle.textContent = '群聊旁听 · 今日插话 ' + groups.reduce((n, g) => n + g.sent, 0) + ' 次';
+          listenRows.replaceChildren();
+          for (const g of groups) {
+            const row = el('div', 'cpq-item');
+            row.append(el('span', 'cpq-kind', g.group),
+              doc.createTextNode((g.receiving ? '' : '未接收 · ') + '插话 ' + g.sent + '/' + g.limit +
+                ' · 判断 ' + g.checks + '/' + (g.limit * 4)));
+            listenRows.append(row);
+          }
           messagesBox.replaceChildren();
           const messages = snapshot.messages || [];
           if (!messages.length) messagesBox.append(el('div', 'cpq-empty', '还没有收到 QQ 消息。'));
           for (const m of messages) {
             const kind = m.messageType === 'group' ? '群聊' : '私聊';
-            const media = [m.imageFiles?.length ? `图 ×${m.imageFiles.length}` : '', m.voicePaths?.length ? '语音' : '', m.filePaths?.length ? '文件' : ''].filter(Boolean).join(' · ');
+            const media = [m.imageFiles?.length ? `图 ×${m.imageFiles.length}` : '', m.voiceText ? '转写 · ' + m.voiceText : m.voiceError ? '语音获取失败' : m.voicePaths?.length ? '语音' : '', m.filePaths?.length ? '文件' : ''].filter(Boolean).join(' · ');
             messagesBox.append(listItem(m.at, kind, `${m.nickname}：${m.text || m.voiceText || '[媒体消息]'}${media ? `（${media}）` : ''}`));
           }
           eventsBox.replaceChildren();

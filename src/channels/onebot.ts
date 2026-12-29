@@ -8,6 +8,7 @@ import { WebSocket } from 'ws';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ChannelMediaStore } from './media-store.ts';
+import { captureVoice, type VoiceSource } from './qq-record.ts';
 import { addressedToBot } from '../group-chat.ts';
 
 export type OneBotState = 'disabled' | 'connecting' | 'online' | 'offline' | 'error';
@@ -60,14 +61,28 @@ export interface OneBotMessage {
   voices: string[];
   filePaths: string[];
   voicePaths: string[];
+  voiceError?: string;
+  senderBot?: boolean;
   replyTo: string;
   replyUserId?: string;
   selfId?: string;
   quote: string;
 }
 
-function textOfSegments(raw: unknown): { mentions: string[]; text: string; images: string[]; files: string[]; voices: string[]; replyTo: string } {
+function textOfSegments(raw: unknown, sources: VoiceSource[] = []) {
   const mentions: string[] = [];
+  const voices: string[] = [];
+  const record = (data: Record<string, unknown>) => {
+    if (sources.length >= 2) return '[语音]';
+    const file = asString(data.file);
+    const id = Number.isSafeInteger(data.file_id) ? String(data.file_id) : asString(data.file_id);
+    const raw = asString(data.base64);
+    const url = asString(data.url) || (raw && 'base64://' + raw.replace(/^base64:\/\//i, ''));
+    sources.push({ file, id, url });
+    // 原始链接和内嵌音频不进消息列表、面板或上下文。
+    voices.push('[语音]');
+    return '[语音]';
+  };
   if (typeof raw === 'string') {
     // OneBot 字符串格式只识别 CQ 段，普通文本里的 @号码 不唤醒。
     for (const match of raw.matchAll(/\[CQ:at,([^\]]+)\]/g)) {
@@ -77,13 +92,24 @@ function textOfSegments(raw: unknown): { mentions: string[]; text: string; image
     const replies = [...raw.matchAll(/\[CQ:reply,([^\]]+)\]/g)];
     const replyTo = replies.length === 1
       ? replies[0][1].split(',').find(part => /^id=-?\d+$/.test(part))?.slice(3) ?? '' : '';
-    return { mentions, text: raw.trim(), images: [], files: [], voices: [], replyTo };
+    const text = raw.replace(/\[CQ:record,([^\]]+)\]/g, (_, args: string) => {
+      const data: Record<string, string> = {};
+      for (const part of args.split(',')) {
+        const eq = part.indexOf('=');
+        const key = part.slice(0, eq);
+        if (eq > 0 && ['file', 'file_id', 'url'].includes(key)) {
+          data[key] = part.slice(eq + 1).replaceAll('&#44;', ',').replaceAll('&#91;', '[')
+            .replaceAll('&#93;', ']').replaceAll('&amp;', '&');
+        }
+      }
+      return record(data);
+    });
+    return { mentions, text: text.trim(), images: [], files: [], voices, replyTo };
   }
   if (!Array.isArray(raw)) return { mentions, text: '', images: [], files: [], voices: [], replyTo: '' };
   const parts: string[] = [];
   const images: string[] = [];
   const files: string[] = [];
-  const voices: string[] = [];
   let replyTo = '';
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
@@ -102,9 +128,7 @@ function textOfSegments(raw: unknown): { mentions: string[]; text: string; image
       files.push(url || name);
       parts.push(`[文件 ${name}]`);
     } else if (segment.type === 'record') {
-      const url = asString(data.url) || asString(data.file);
-      if (url) voices.push(url);
-      parts.push('[语音]');
+      parts.push(record(data));
     } else if (segment.type === 'reply') {
       replyTo = replyTo || !/^-?\d+$/.test(String(data.id)) ? 'ambiguous' : String(data.id);
       parts.push('[引用]');
@@ -120,8 +144,12 @@ function textOfSegments(raw: unknown): { mentions: string[]; text: string; image
 }
 
 export function parseMessagePayload(payload: Record<string, unknown>): OneBotMessage {
+  return parseWithSources(payload, []);
+}
+
+function parseWithSources(payload: Record<string, unknown>, sources: VoiceSource[]): OneBotMessage {
   const sender = payload.sender && typeof payload.sender === 'object' ? payload.sender as Record<string, unknown> : {};
-  const parsed = textOfSegments(payload.message);
+  const parsed = textOfSegments(payload.message, sources);
   return {
     at: new Date().toISOString(),
     messageType: payload.message_type === 'group' ? 'group' : 'private',
@@ -129,6 +157,7 @@ export function parseMessagePayload(payload: Record<string, unknown>): OneBotMes
     groupId: String(payload.group_id ?? ''),
     nickname: asString(sender.card) || asString(sender.nickname) || String(payload.user_id ?? ''),
     messageId: String(payload.message_id ?? ''),
+    senderBot: payload.is_bot === true || sender.is_bot === true || sender.bot === true || sender.role === 'bot',
     selfId: String(payload.self_id ?? ''),
     mentions: parsed.mentions,
     text: parsed.text,
@@ -176,6 +205,7 @@ export class OneBotChannel {
   private events: OneBotEvent[] = [];
   private messages: OneBotMessage[] = [];
   private sentGroups = new Map<string, string>();
+  onGroupAddressed?: (message: OneBotMessage) => void;
   onMessage: ((message: OneBotMessage) => void | Promise<void>) | null = null;
   private echoSeq = 0;
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
@@ -314,7 +344,7 @@ export class OneBotChannel {
     return this.config.sttCommand;
   }
 
-  accepts(message: OneBotMessage): boolean {
+  accepts(message: Pick<OneBotMessage, 'messageType' | 'groupId' | 'userId'>): boolean {
     const patterns = this.config.receive.split(/[,\s]+/).filter(Boolean);
     if (!patterns.length || patterns.includes('*')) return true;
     const key = `${message.messageType}:${message.messageType === 'group' ? message.groupId : message.userId}`;
@@ -533,7 +563,7 @@ export class OneBotChannel {
           if (pending) {
             clearTimeout(pending.timer);
             this.pending.delete(payload.echo);
-            if (payload.status === 'failed' || payload.retcode) {
+            if (payload.status === 'failed' || (payload.retcode != null && Number(payload.retcode) !== 0)) {
               const error = new Error(asString(payload.wording, asString(payload.message, 'OneBot action 失败')));
               error.name = 'OneBotRejected';
               pending.reject(error);
@@ -549,7 +579,8 @@ export class OneBotChannel {
         this.eventCount += 1;
         this.lastEventAt = new Date().toISOString();
         if (type === 'message') {
-          const message = parseMessagePayload(payload);
+          const sources: VoiceSource[] = [];
+          const message = parseWithSources(payload, sources);
           if (!this.accepts(message)) return;
           const self = this.statusExtra.selfId || message.selfId || '';
           if (self && message.selfId && self !== message.selfId) return;
@@ -561,8 +592,12 @@ export class OneBotChannel {
           this.messages.push(message);
           if (this.messages.length > 100) this.messages = this.messages.slice(-100);
           this.pushEvent({ at: this.lastEventAt, type, detail: this.describeEvent(payload, message) });
-          if (message.messageType === 'private' || addressedToBot(message, self)) {
-            await Promise.all([this.captureImages(message), this.captureAttachments(message)]);
+          const addressed = message.messageType === 'group' && addressedToBot(message, self);
+          if (addressed) {
+            try { this.onGroupAddressed?.(message); } catch { /* 取消旁听失败不丢弃点名 */ }
+          }
+          if (message.messageType === 'private' || addressed) {
+            await Promise.all([this.captureImages(message), this.captureAttachments(message, sources, socket)]);
           }
           if (this.socket !== socket) return;
           try { await this.onMessage?.(message); } catch { /* 回调失败不影响连接 */ }
@@ -600,13 +635,19 @@ export class OneBotChannel {
     }
   }
 
-  private async captureAttachments(message: OneBotMessage): Promise<void> {
+  private async captureAttachments(message: OneBotMessage, sources: VoiceSource[], socket: WebSocket): Promise<void> {
     const [files, voices] = await Promise.all([
       Promise.all(message.files.slice(0, 3).map((url) => /^https?:/i.test(url) ? this.media.capture(url, true) : null)),
-      Promise.all(message.voices.slice(0, 2).map((url) => /^https?:/i.test(url) ? this.media.capture(url, true) : null)),
+      Promise.all(sources.map(source => captureVoice(source, this.media, (action, params) => {
+        if (this.socket !== socket) throw new Error('连接已变化');
+        return this.call(action, params, 6_000);
+      }, socket.url))),
     ]);
     for (const record of files) if (record) message.filePaths.push(record.path);
-    for (const record of voices) if (record) message.voicePaths.push(record.path);
+    for (const voice of voices) {
+      if (voice.path) message.voicePaths.push(voice.path);
+      else message.voiceError = voice.error;
+    }
   }
 
   private describeEvent(payload: Record<string, unknown>, message?: OneBotMessage): string {

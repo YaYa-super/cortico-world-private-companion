@@ -1546,7 +1546,7 @@
     },
     {
       "name": "qq_transcribe_voice",
-      "description": "用本机配置的语音转写命令把一条 QQ 语音转成文字；未配置命令会明确报错。",
+      "description": "转写已保存的一条 QQ 语音。有本机转写命令时优先使用，否则使用本扩展的 DeepSeek ASR。",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -1563,7 +1563,7 @@
       "tags": [
         "read"
       ],
-      "summary": "转写 QQ 语音（需本机命令）。"
+      "summary": "转写 QQ 语音（本机命令或 DeepSeek）。"
     },
     {
       "name": "qq_reply",
@@ -2134,7 +2134,7 @@
     {
       "type": "qq.message",
       "description": {
-        "zh": "QQ 私聊或群聊消息。群里直接提及、引用自己的消息优先，面向全群的求助有冷却。",
+        "zh": "QQ 私聊或群聊消息。群里直接提及、引用自己的消息优先。群聊旁听默认关闭，主动接话单独限频。",
         "en": "QQ messages. Direct mentions and replies take priority over group requests."
       },
       "trigger": "flush"

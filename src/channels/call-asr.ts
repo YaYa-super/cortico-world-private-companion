@@ -63,7 +63,7 @@ export function deepSeekCallReady(key:string):boolean {
 }
 
 // 浏览器录音和本地转写共用解码器。管道输出没有可回填的音频长度，直接在内存写标准 WAV 头。
-function monoWav(pcm:Buffer) {
+export function monoWav(pcm:Buffer) {
   const wav=Buffer.alloc(44+pcm.length);
   wav.write('RIFF',0);
   wav.writeUInt32LE(36+pcm.length,4);

@@ -37,18 +37,14 @@ const MAX_RECORDS = 20_000;
 
 function privateHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host.endsWith('.local') || host === '::1' || host === '0.0.0.0') return true;
-  if (/^(fc|fd|fe80:)/i.test(host)) return true;
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true;
-  const m = /^172\.(\d+)\./.exec(host);
-  return Boolean(m && Number(m[1]) >= 16 && Number(m[1]) <= 31);
+  return host === 'localhost' || host.endsWith('.local') || (isIP(host) !== 0 && privateIp(host));
 }
 
 export function publicHttpUrl(raw: string): URL | null {
   try {
     const url = new URL(raw);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-    if (privateHost(url.hostname)) return null;
+    if (url.username || url.password || privateHost(url.hostname)) return null;
     return url;
   } catch {
     return null;
@@ -58,7 +54,7 @@ export function publicHttpUrl(raw: string): URL | null {
 
 function privateIp(address: string): boolean {
   const host = address.toLowerCase();
-  if (host === '::1' || host === '::' || /^(fc|fd|fe80:)/i.test(host)) return true;
+  if (/^(::|fc|fd|fe[89ab][0-9a-f]:)/i.test(host)) return true;
   if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || host === '0.0.0.0') return true;
   const m = /^172\.(\d+)\./.exec(host);
   return Boolean(m && Number(m[1]) >= 16 && Number(m[1]) <= 31);
@@ -67,10 +63,7 @@ function privateIp(address: string): boolean {
 async function assertPublicHost(hostname: string): Promise<void> {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (privateHost(host)) throw new Error('私有地址');
-  if (isIP(host)) {
-    if (privateIp(host)) throw new Error('私有地址');
-    return;
-  }
+  if (isIP(host)) return;
   const rows = await lookup(host, { all: true });
   if (!rows.length || rows.some((row) => privateIp(row.address))) throw new Error('私有地址');
 }
@@ -217,10 +210,9 @@ export class ChannelMediaStore {
   }
 
 
-  async capture(raw: string, allowAny = false): Promise<MediaRecord | null> {
+  async download(raw: string, allowAny: boolean, maxBytes: number) {
     let target = publicHttpUrl(raw);
     if (!target) return null;
-    const maxBytes = allowAny ? MAX_FILE_BYTES : MAX_IMAGE_BYTES;
     try {
       let response: Response | null = null;
       for (let hop = 0; hop <= 3; hop += 1) {
@@ -241,14 +233,32 @@ export class ChannelMediaStore {
       if (!allowAny && !mime.startsWith('image/')) return null;
       if (allowAny && !/^(image|audio|video|text|application)\//.test(mime)) return null;
       const length = Number(response.headers.get('content-length') || 0);
-      if (length > maxBytes) return null;
+      if (length > maxBytes) { await response.body?.cancel().catch(() => {}); return null; }
       const bytes = await readLimited(response, maxBytes);
-      if (!bytes) return null;
+      return bytes ? { bytes, mime, url: target.toString() } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async capture(raw: string, allowAny = false): Promise<MediaRecord | null> {
+    const result = await this.download(raw, allowAny, allowAny ? MAX_FILE_BYTES : MAX_IMAGE_BYTES);
+    return result ? this.store(result.bytes, result.mime, result.url) : null;
+  }
+
+  /** 语音从 OneBot 本机文件、临时链接或直接返回的二进制进入，索引只保存本地副本。 */
+  saveVoice(bytes: Uint8Array, mime: string) {
+    return this.store(bytes, mime, '');
+  }
+
+  private store(bytes: Uint8Array, mime: string, url: string): MediaRecord | null {
+    try {
       const hash = createHash('sha256').update(bytes).digest('hex');
       const existing = this.records.get(hash);
       const now = new Date().toISOString();
       if (existing) {
         existing.lastSeenAt = now;
+        if (mime.startsWith('audio/') && !url) existing.mime = mime;
         this.save();
         return existing;
       }
@@ -258,7 +268,7 @@ export class ChannelMediaStore {
       const path = join(this.dir, `${hash.slice(0, 24)}${ext}`);
       writeFileSync(path, bytes);
       const record: MediaRecord = {
-        hash, path, url: target.toString(), mime, size: bytes.byteLength, firstSeenAt: now, lastSeenAt: now,
+        hash, path, url, mime, size: bytes.byteLength, firstSeenAt: now, lastSeenAt: now,
       };
       this.records.set(hash, record);
       while (this.records.size > MAX_RECORDS) {

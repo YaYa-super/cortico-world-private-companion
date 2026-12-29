@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { LLMProviderEntry, ModelSpec, WorldHost } from 'cortico/core/types.ts';
 
-import type { Request, Response } from 'cortico/protocol/open-responses/index.ts';
+import type { Request, Response, Schemas } from 'cortico/protocol/open-responses/index.ts';
 
 type Tiers = readonly {thinking:boolean;effort?:string}[];
 
@@ -82,5 +82,32 @@ export async function openRoomModel<T extends ModelSpec>(
       return response.output.flatMap(item=>item.type==='message'
         ? item.content.flatMap(part=>part.type==='output_text'?[part.text]:[]) : []).join('');
     },
+  };
+}
+
+export function shortDialogueSpec(spec: ModelSpec, context?: number,
+  tiers:readonly {thinking:boolean;effort?:string}[]=[], purpose:'chat'|'undo'|'brief'='brief') {
+  const ceiling = Math.min(context ?? Infinity, spec.contextWindow ?? Infinity) - 8192;
+  const budget = Math.min(768, ceiling);
+  if (budget <= 0) throw new Error('当前模型上下文不足');
+  const local={...spec,maxTokens:budget};
+  if (!spec.thinking) return local;
+  // 聊棋优先轻度推理，群聊判断和悔棋短答优先免思考。不开启用户已关掉的思考。
+  const low=tiers.some(t=>t.thinking && t.effort==='low');
+  if (purpose==='chat' && low) return {...local,reasoningEffort:'low' as const};
+  if (tiers.some(t=>!t.thinking)) return {...local,thinking:false,reasoningEffort:undefined};
+  if (low) return {...local,reasoningEffort:'low' as const};
+  return local;
+}
+
+export function roomTextRequest(spec:ModelSpec, instructions:string, text:string):Request {
+  return {
+    model:spec.model, store:false, max_output_tokens:spec.maxTokens,
+    reasoning:spec.thinking
+      ? (spec.reasoningEffort ? {effort:spec.reasoningEffort as Schemas['ReasoningEffortEnum']} : {})
+      : {effort:'none'},
+    ...(spec.temperature===undefined ? {} : {temperature:spec.temperature}),
+    instructions,
+    input:[{type:'message',role:'user',content:[{type:'input_text',text}]}],
   };
 }

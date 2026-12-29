@@ -149,7 +149,7 @@ test('utility：记忆由头绕过刚聊过成本', () => {
   assert.ok(result.score > 0.45, String(result.score));
 });
 
-test('onebot_call 只计成功的 send_*，和桌宠同一轮只计一次', async t => {
+test('onebot_call 只计成功的私聊，和桌宠同一轮只计一次', async t => {
   const w = world({ qqChannelEnabled: true }) as any;
   t.after(() => w.memoryStore.close());
   const records: object[] = [];
@@ -170,7 +170,7 @@ test('onebot_call 只计成功的 send_*，和桌宠同一轮只计一次', asyn
   records.push({ cursor: 1, type: 'desktop-pet.self', source: 'desktop-pet', contextDelivery: 'archive-only',
     ts: new Date().toISOString(), meta: { kind: 'say' }, text: '喵' });
   w.onTurnEnded();
-  assert.equal(w.state.sentTexts.at(-1).text, '饭吃了没 / 群里说一句 / 喵');
+  assert.equal(w.state.sentTexts.at(-1).text, '饭吃了没 / 喵');
   assert.equal(w.spokenCount(), 1);
 });
 

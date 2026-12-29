@@ -1,6 +1,6 @@
 import type { ModelSpec, WorldHost } from 'cortico/core/types.ts';
-import type { Request, Schemas } from 'cortico/protocol/open-responses/index.ts';
-import { openRoomModel, RoomResponseError } from './room-model.ts';
+import type { Request } from 'cortico/protocol/open-responses/index.ts';
+import { openRoomModel, RoomResponseError, roomTextRequest as chessRequest } from './room-model.ts';
 
 export type GameKind = 'chess' | 'xiangqi' | 'gomoku';
 export type MoveInput = {
@@ -19,33 +19,7 @@ export function hardSpec(spec: ModelSpec, context?: number) {
   return {...spec, maxTokens: budget};
 }
 
-// 聊棋和申请悔棋只需要短答，不占用走棋的长推理额度。
-export function dialogueSpec(spec: ModelSpec, context?: number,
-  tiers:readonly {thinking:boolean;effort?:string}[]=[], purpose:'chat'|'undo'='undo') {
-  const ceiling = Math.min(context ?? Infinity, spec.contextWindow ?? Infinity) - 8192;
-  const budget = Math.min(768, ceiling);
-  if (budget <= 0) throw new Error('当前模型上下文不足');
-  const local={...spec,maxTokens:budget};
-  if (!spec.thinking) return local;
-  // 聊棋可以独立用轻度推理判断局面，悔棋的短答保持原设置。不开启用户已关掉的思考。
-  const low=tiers.some(t=>t.thinking && t.effort==='low');
-  if (purpose==='chat' && low) return {...local,reasoningEffort:'low' as const};
-  if (tiers.some(t=>!t.thinking)) return {...local,thinking:false,reasoningEffort:undefined};
-  if (low) return {...local,reasoningEffort:'low' as const};
-  return local;
-}
-
-export function chessRequest(spec:ModelSpec, instructions:string, text:string):Request {
-  return {
-    model:spec.model, store:false, max_output_tokens:spec.maxTokens,
-    reasoning:spec.thinking
-      ? (spec.reasoningEffort ? {effort:spec.reasoningEffort as Schemas['ReasoningEffortEnum']} : {})
-      : {effort:'none'},
-    ...(spec.temperature===undefined ? {} : {temperature:spec.temperature}),
-    instructions,
-    input:[{type:'message',role:'user',content:[{type:'input_text',text}]}],
-  };
-}
+export { shortDialogueSpec as dialogueSpec, roomTextRequest as chessRequest } from './room-model.ts';
 
 // 三种棋共用。仅在本手确实允许申请时加入当前请求，不为回顾另开一轮。
 export const undoReflection='先回顾自己上一手，看看有没有失误、漏看的威胁，或现在想到更好的走法。'+

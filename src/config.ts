@@ -43,6 +43,12 @@ export interface CompanionConfig {
   biliDailyComments: number;
   /** 原生 QQ：自动转写收到的语音。 */
   qqTranscribeVoice: boolean;
+  /** 旁听仅在明确列出的群生效，收消息仍受 QQ 通道接收范围限制。 */
+  qqGroupListenEnabled: boolean;
+  qqGroupListenIds: string;
+  qqGroupListenCooldownMinutes: number;
+  qqGroupListenDailyLimit: number;
+  qqGroupListenQuietHours: string;
   deepseekBaseUrl: string;
   /** 按需联网问答；默认开启，模型只在需要最新信息时调用。 */
   webSearchEnabled: boolean;
@@ -195,6 +201,11 @@ export const COMPANION_DEFAULTS: CompanionConfig = {
   biliOwnerUid: '',
   biliDailyComments: 3,
   qqTranscribeVoice: true,
+  qqGroupListenEnabled: false,
+  qqGroupListenIds: '',
+  qqGroupListenCooldownMinutes: 5,
+  qqGroupListenDailyLimit: 15,
+  qqGroupListenQuietHours: '',
   deepseekBaseUrl: 'https://api.deepseek.com',
   webSearchEnabled: true,
   webSearchModel: 'deepseek-flash',
@@ -267,6 +278,27 @@ export const COMPANION_DEFAULTS: CompanionConfig = {
 
 export function companionDefaults(): CompanionConfig {
   return { ...COMPANION_DEFAULTS };
+}
+
+const groupIdsPattern = /^(?:[1-9]\d{0,19}(?:[\s,，]+[1-9]\d{0,19}){0,49})?$/;
+const groupQuietPattern = /^(?:((?:[01]\d|2[0-3]):[0-5]\d)\s*-\s*((?:[01]\d|2[0-3]):[0-5]\d))?$/;
+const idsHint = '请填最多 50 个数字群号，用逗号或空格分隔，不支持 *';
+const hoursHint = '请按 23:00-07:00 填写，或留空跟随免打扰';
+
+/** 空列表不旁听任何群。有错误时整组停用，避免误收其他群。 */
+export function parseQqGroupListenIds(value: unknown): string[] | null {
+  if (typeof value !== 'string') return null;
+  const input = value.trim();
+  if (!groupIdsPattern.test(input)) return null;
+  return input ? [...new Set(input.split(/[\s,，]+/))] : [];
+}
+
+/** 留空跟随免打扰，格式错误时返回 null，调用方暂停旁听。 */
+export function parseQqGroupListenQuietHours(value: unknown): [string, string] | null | undefined {
+  if (typeof value !== 'string') return null;
+  const match = groupQuietPattern.exec(value.trim());
+  if (!match) return null;
+  return match[1] ? [match[1], match[2]!] : undefined;
 }
 
 export interface ConfigGroupSchema {
@@ -359,6 +391,28 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
         type: 'boolean',
         title: '自动转写 QQ 语音',
         description: '收到 QQ 语音时自动转成文字再交给角色。使用 DeepSeek ASR；关闭后只保留音频文件。',
+      },
+      'worlds.companion.qqGroupListenEnabled': {
+        type: 'boolean', title: '群聊旁听', 'x-hot': true,
+        description: '将本群近期文字交给模型判断是否接话，会消耗 Token。被 @ 或引用时仍优先回复。',
+      },
+      'worlds.companion.qqGroupListenIds': {
+        type: 'string', title: '旁听群号', 'x-hot': true,
+        description: '用逗号或空格分隔，留空不旁听。还需在 QQ → 连接设置 → 接收会话中允许这些群。',
+        pattern: groupIdsPattern.source, 'x-error': idsHint, 'x-placeholder': '123456, 234567',
+      },
+      'worlds.companion.qqGroupListenCooldownMinutes': {
+        type: 'integer', title: '每群插话间隔', minimum: 1, maximum: 1440, 'x-suffix': '分钟', 'x-hot': true,
+        description: '每群单独冷却。合并 8 秒内的消息，至少间隔 1 分钟才再次请求模型判断。',
+      },
+      'worlds.companion.qqGroupListenDailyLimit': {
+        type: 'integer', title: '每群每日插话上限', minimum: 1, maximum: 100, 'x-suffix': '次', 'x-hot': true,
+        description: '成功接话才计一次，不占用主动联系额度，也不计入「今日主动」。每日判断最多为该上限的 4 倍。',
+      },
+      'worlds.companion.qqGroupListenQuietHours': {
+        type: 'string', title: '旁听静默时段', 'x-hot': true,
+        description: '留空跟随免打扰，可跨午夜。角色睡觉时也不主动插话。',
+        pattern: groupQuietPattern.source, 'x-error': hoursHint, 'x-placeholder': '23:00-07:00',
       },
       'worlds.companion.screenEnabled': {
         type: 'boolean',
@@ -884,7 +938,27 @@ const MEMORY_KEYS = [
   'gitmemWorkspace', 'gitmemReadThrough', 'styleNote', 'screenEnabled', 'screenProbeAfterMinutes', 'screenProbeSalience', 'screenProbeIdleLimitSeconds',
   'webSearchEnabled', 'webSearchModel', 'webSearchMaxSearches', 'webSearchMaxTokens',
 ];
-const QQ_KEYS = ['qqChannelEnabled', 'qqTranscribeVoice', 'idleQzoneEnabled'];
+const QQ_LISTEN_KEYS = ['qqGroupListenEnabled', 'qqGroupListenIds', 'qqGroupListenCooldownMinutes',
+  'qqGroupListenDailyLimit', 'qqGroupListenQuietHours'];
+const QQ_KEYS = ['qqChannelEnabled', 'qqTranscribeVoice', 'idleQzoneEnabled', ...QQ_LISTEN_KEYS];
+
+/** 与设置页使用相同约束，直接调用 settings/save 也只接受合法的部分更新。 */
+export function validateQqGroupListenSettings(patch: Record<string, unknown>): string {
+  for (const key of QQ_LISTEN_KEYS) {
+    if (!Object.hasOwn(patch, key)) continue;
+    const value = patch[key];
+    const schema = property(key)[1];
+    if (key === 'qqGroupListenIds' && parseQqGroupListenIds(value) === null) return idsHint;
+    if (key === 'qqGroupListenQuietHours' && parseQqGroupListenQuietHours(value) === null) return hoursHint;
+    if (schema.type === 'boolean' && typeof value !== 'boolean') return '群聊旁听开关无效';
+    if (schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value)
+      || value < Number(schema.minimum) || value > Number(schema.maximum))) {
+      return schema.title + '请填写 ' + schema.minimum + ' 到 ' + schema.maximum + ' 之间的整数';
+    }
+  }
+  return '';
+}
+
 const BILI_KEYS = [
   'biliChannelEnabled', 'biliCookieFile', 'biliInboxPushEnabled', 'biliInboxPollMinutes',
   'biliBrowserPath', 'biliReplyEnabled', 'biliInteractEnabled', 'biliOwnerUid', 'biliDailyComments',

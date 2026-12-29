@@ -20,7 +20,7 @@ const sections = [
   { id: 'memory', name: '记忆', color: '#8c789c', keys: 'memoryEnabled memoryCapture memoryRetentionDays journalInPrompt', more: 'memoryNotesInPrompt userModelInPrompt workingMemoryInPrompt emotionEchoEnabled musingEnabled musingIdleHours musingDailyCap mergeEnabled mergeSimilarity mindLogLevel gitmemWorkspace gitmemReadThrough' },
   { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq codexImageEnabled selfieEnabled selfieShareEnabled', more: 'selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled selfieBaseUrl selfieModel' },
   { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
-  { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice' },
+  { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice qqGroupListenEnabled qqGroupListenIds', more: 'qqGroupListenCooldownMinutes qqGroupListenDailyLimit qqGroupListenQuietHours' },
   { id: 'media', name: '感知与联网', color: '#6d9389', keys: 'screenEnabled webSearchEnabled preferLocalMediaVision mediaAutoCaptionEnabled', more: 'screenProbeAfterMinutes screenProbeSalience screenProbeIdleLimitSeconds webSearchModel webSearchMaxSearches webSearchMaxTokens mediaCaptionBaseUrl mediaCaptionModel mediaCaptionCommand' },
   { id: 'lab', name: '实验功能', color: '#877d70', keys: 'cognitionMode heartbeatEnabled', more: 'cognitionIntervalMin cognitionContactMode heartbeatMinIdleMinutes heartbeatChancePercent' },
 ];
@@ -80,7 +80,7 @@ return { panels: { settings: { async mount(ctx) {
   let syncSelfieKey, keyWrite;
   const navButtons = new Map();
   const undo = button('撤销修改', () => { draft.clear(); render(); status(); });
-  const save = button('保存修改', persist, 'fs-btn primary');
+  const save = button('保存修改', () => persist(), 'fs-btn primary');
   foot.append(note, undo, save);
   app.append(style, head, layout, foot);
   ctx.root.append(app);
@@ -92,7 +92,8 @@ return { panels: { settings: { async mount(ctx) {
     nav.append(b); navButtons.set(section.id, b);
   }
   function status(message, failed = false) {
-    note.textContent = message ?? (draft.size ? draft.size + ' 项待保存' : '当前设置已同步');
+    note.textContent = message ?? (draft.has('qqGroupListenIds') ? '请核对群号后点击「保存修改」'
+      : draft.size ? draft.size + ' 项待保存' : '当前设置已同步');
     note.classList.toggle('bad', failed);
     save.disabled = busy || !draft.size;
     undo.hidden = !draft.size;
@@ -108,6 +109,7 @@ return { panels: { settings: { async mount(ctx) {
       const step = s.multipleOf || s.step;
       if (step && Math.abs(value / step - Math.round(value / step)) > 1e-7) return '步长为 ' + step;
     }
+    if (s.pattern && !new RegExp(s.pattern).test(value.trim())) return s['x-error'] || '格式不正确';
     if (timeKeys.has(field.key) && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return '请输入有效时间';
     return '';
   }
@@ -136,7 +138,7 @@ return { panels: { settings: { async mount(ctx) {
       input = el('input');
       input.type = 'checkbox'; input.setAttribute('role', 'switch'); input.checked = value === true;
     } else {
-      input = el(key === 'styleNote' ? 'textarea' : 'input');
+      input = el(key === 'styleNote' || key === 'qqGroupListenIds' ? 'textarea' : 'input');
       const numeric = s.type === 'number' || s.type === 'integer';
       if (input.tagName === 'INPUT') input.type = numeric ? 'number' : timeKeys.has(key) ? 'time' : 'text';
       if (numeric) {
@@ -144,6 +146,7 @@ return { panels: { settings: { async mount(ctx) {
         if (s.maximum != null) input.max = s.maximum;
         input.step = s.multipleOf || s.step || (s.type === 'integer' ? 1 : 'any');
       }
+      if (s['x-placeholder']) input.placeholder = s['x-placeholder'];
       input.value = value ?? '';
     }
     input.id = label.htmlFor;
@@ -266,7 +269,11 @@ return { panels: { settings: { async mount(ctx) {
     }
     body.append(list(words(current.keys), current.id === 'quick'));
     const more = categoryKeys(current).filter((key) => !words(current.keys).includes(key));
-    if (more.length) {
+    if (more.length && current.id === 'qq') {
+      const details = el('details', 'fs-advanced');
+      details.append(el('summary', '', '旁听频率与静默时段'), list(more));
+      body.append(details);
+    } else if (more.length) {
       body.append(el('h4', '', current.id === 'sharing' ? '生图服务' : '更多设置'), list(more));
     }
   }
@@ -279,7 +286,8 @@ return { panels: { settings: { async mount(ctx) {
     return keys.filter((k) => fields.has(k));
   }
   async function persist(auto = false) {
-    if (busy || !draft.size) return;
+    // 输入到一半的群号也可能属于真实群，需等用户核对完整列表后再生效。
+    if (busy || !draft.size || (auto && draft.has('qqGroupListenIds'))) return;
     const changes = new Map();
     for (const [k, value] of draft) {
       const f = fields.get(k), problem = validate(f, value);
@@ -5750,7 +5758,11 @@ return {
         const messagesLbl = el('div', 'cpq-lbl');
         messagesLbl.append(el('b', '', '最近消息'), el('span', '', '私聊 / 群聊'));
         const messagesBox = el('div', 'cpq-list');
-        messagesCard.append(messagesLbl, messagesBox);
+        const listen = el('details', '');
+        const listenTitle = el('summary', '');
+        const listenRows = el('div', 'cpq-list');
+        listen.append(listenTitle, listenRows);
+        messagesCard.append(messagesLbl, messagesBox, listen);
 
         const eventsCard = el('div', 'cpq-card');
         const eventsLbl = el('div', 'cpq-lbl');
@@ -5869,12 +5881,23 @@ return {
           accountValue.textContent = status.selfId || '未登录';
           eventValue.textContent = String(status.eventCount ?? 0);
           lastValue.textContent = fmtTime(status.lastEventAt);
+          const groups = snapshot.listening || [];
+          listen.hidden = !groups.length;
+          listenTitle.textContent = '群聊旁听 · 今日插话 ' + groups.reduce((n, g) => n + g.sent, 0) + ' 次';
+          listenRows.replaceChildren();
+          for (const g of groups) {
+            const row = el('div', 'cpq-item');
+            row.append(el('span', 'cpq-kind', g.group),
+              doc.createTextNode((g.receiving ? '' : '未接收 · ') + '插话 ' + g.sent + '/' + g.limit +
+                ' · 判断 ' + g.checks + '/' + (g.limit * 4)));
+            listenRows.append(row);
+          }
           messagesBox.replaceChildren();
           const messages = snapshot.messages || [];
           if (!messages.length) messagesBox.append(el('div', 'cpq-empty', '还没有收到 QQ 消息。'));
           for (const m of messages) {
             const kind = m.messageType === 'group' ? '群聊' : '私聊';
-            const media = [m.imageFiles?.length ? `图 ×${m.imageFiles.length}` : '', m.voicePaths?.length ? '语音' : '', m.filePaths?.length ? '文件' : ''].filter(Boolean).join(' · ');
+            const media = [m.imageFiles?.length ? `图 ×${m.imageFiles.length}` : '', m.voiceText ? '转写 · ' + m.voiceText : m.voiceError ? '语音获取失败' : m.voicePaths?.length ? '语音' : '', m.filePaths?.length ? '文件' : ''].filter(Boolean).join(' · ');
             messagesBox.append(listItem(m.at, kind, `${m.nickname}：${m.text || m.voiceText || '[媒体消息]'}${media ? `（${media}）` : ''}`));
           }
           eventsBox.replaceChildren();
