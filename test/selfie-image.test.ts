@@ -96,7 +96,7 @@ test('自拍参考图拒绝共享目录、非图片、目录、超限文件、�
   assert.equal(api.calls(), 0);
 });
 
-test('自拍只上传必需字段和角色图，默认使用图标，自定义图不泄露文件名，本机可免密', async t => {
+test('自拍按默认格式上传角色图，默认使用图标，自定义图不泄露文件名，本机可免密', async t => {
   const uploads: { url?: string; method?: string; auth?: string; form: FormData }[] = [];
   const api = await mockApi(t, async (req, res) => {
     const chunks: Buffer[] = [];
@@ -115,7 +115,9 @@ test('自拍只上传必需字段和角色图，默认使用图标，自定义�
     assert.equal(url, '/proxy/v1/images/edits');
     assert.equal(method, 'POST');
     assert.equal(auth, referencePath ? undefined : 'Bearer test-only-secret');
-    assert.deepEqual([...form.keys()].sort(), ['image', 'model', 'prompt']);
+    assert.deepEqual([...form.keys()].sort(), ['image', 'model', 'prompt', 'response_format']);
+    assert.equal(form.get('response_format'), 'b64_json');
+    assert.equal(form.has('size'), false);
     assert.equal(form.get('model'), opts.model);
     const file = form.get('image') as File;
     assert.equal(file.type, 'image/png');
@@ -188,4 +190,44 @@ test('自拍无 Content-Length 时仍限制分块传输字节数', async t => {
     res.end('","data":[{"b64_json":"' + png.toString('base64') + '"}]}');
   });
   await assert.rejects(generateSelfie({ ...opts, baseUrl: api.baseUrl }), /过大/);
+});
+
+test('中转默认返回外链，自动请求 b64_json 即可得到原图，尺寸独立可选，全程只提交一次', async t => {
+  const uploads:FormData[]=[];
+  const api=await mockApi(t,async(req,res)=>{
+    const chunks:Buffer[]=[];
+    for await (const chunk of req) chunks.push(chunk);
+    const form=await new Response(Buffer.concat(chunks), {headers:{'content-type':req.headers['content-type']!}}).formData();
+    uploads.push(form);
+    res.end(JSON.stringify({data:[form.get('response_format')==='b64_json'
+      ? {b64_json:png.toString('base64')} : {url:'https://example.invalid/image?token=secret'}]}));
+  });
+  const input={...opts,baseUrl:api.baseUrl};
+  assert.deepEqual((await generateSelfie({...input,size:'1536x1024'})).bytes,png);
+  assert.equal(api.calls(),1);
+  assert.equal(uploads[0].get('size'),'1536x1024');
+  await assert.rejects(generateSelfie({...input,responseFormat:'default'}),/HTTP 200.*链接/);
+  assert.equal(api.calls(),2);
+  assert.equal(uploads[1].has('response_format'),false);
+  assert.equal(uploads[1].has('size'),false);
+});
+
+test('官方接口自动省略 response_format，显式设置可覆盖；只发送允许的尺寸',async t=>{
+  const requests:FormData[]=[];
+  t.mock.method(globalThis,'fetch',async (_url:unknown,init:RequestInit)=>{
+    requests.push(init.body as FormData);
+    return Response.json({data:[{b64_json:png.toString('base64')}]});
+  });
+  const input={...opts,baseUrl:'https://api.openai.com/v1'};
+  await generateSelfie(input);
+  assert.deepEqual([...requests[0].keys()].sort(),['image','model','prompt']);
+  await generateSelfie({...input,responseFormat:'b64_json',size:'1024x1536'});
+  assert.equal(requests[1].get('response_format'),'b64_json');
+  assert.equal(requests[1].get('size'),'1024x1536');
+  await generateSelfie({...input,baseUrl:'https://api.openai.com.example.invalid/v1',size:'1024x1024'});
+  assert.equal(requests[2].get('response_format'),'b64_json');
+  assert.equal(requests[2].get('size'),'1024x1024');
+  await assert.rejects(generateSelfie({...input,size:'bad' as never}),/尺寸/);
+  await assert.rejects(generateSelfie({...input,responseFormat:'url' as never}),/格式/);
+  assert.equal(requests.length,3);
 });

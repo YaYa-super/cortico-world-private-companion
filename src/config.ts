@@ -19,6 +19,8 @@ export interface CompanionConfig {
   selfiePreviewEnabled: boolean;
   selfieBaseUrl: string;
   selfieModel: string;
+  selfieResponseFormat: 'auto' | 'b64_json' | 'default';
+  selfieSize: 'auto' | '1024x1024' | '1536x1024' | '1024x1536';
   selfieReferencePath: string;
   selfieOutfit: string;
   selfieDailyLimit: number;
@@ -186,6 +188,8 @@ export const COMPANION_DEFAULTS: CompanionConfig = {
   selfiePreviewEnabled: false,
   selfieBaseUrl: '',
   selfieModel: '',
+  selfieResponseFormat: 'auto',
+  selfieSize: 'auto',
   selfieReferencePath: '',
   selfieOutfit: '',
   selfieDailyLimit: 1,
@@ -483,6 +487,14 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
         type: 'string', title: '生图模型',
         description: '填写服务提供的模型名，需支持带参考图的 /images/edits 和 base64 图片返回。',
       },
+      'worlds.companion.selfieResponseFormat': {
+        type: 'string', title: '自拍返回格式', enum: ['auto', 'b64_json', 'default'],
+        description: '自动模式向兼容接口请求 Base64，直连 OpenAI 时省略 response_format。若接口不接受该参数，选「接口默认」。仅返回链接的图片无法保存。',
+      },
+      'worlds.companion.selfieSize': {
+        type: 'string', title: '自拍尺寸', enum: ['auto', '1024x1024', '1536x1024', '1024x1536'],
+        description: '自动时由生图服务决定尺寸。指定尺寸前请确认模型支持，费用可能随尺寸变化。',
+      },
       'worlds.companion.selfieReferencePath': {
         type: 'string', title: '角色参考图',
         description: '选有权使用的 PNG、JPEG 或 WebP，最大 8 MB。留空用本项目的鱼鱼头像。',
@@ -493,7 +505,7 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
       },
       'worlds.companion.selfieDailyLimit': {
         type: 'integer', title: '每天最多尝试闲时自拍', minimum: 1, maximum: 5,
-        description: '默认每天一次，失败也占用次数。生成后留存或分享不会再次生图。',
+        description: '默认每天一次。提交前发现配置或参考图错误不占次数。已提交或结果不明时不自动重试。',
       },
       'worlds.companion.idleQzoneEnabled': {
         type: 'boolean', title: '允许闲时发 QQ 空间说说',
@@ -929,7 +941,7 @@ const MEMORY_KEYS = [
   'idleGateMin', 'quietStart', 'quietEnd', 'sleepStart', 'sleepEnd',
   'agendaEnabled', 'energyDecayPerHour', 'journalInPrompt', 'idleActivitiesEnabled', 'idleWritingEnabled',
   'expressionLearningEnabled', 'companionOwnerQq', 'codexImageEnabled', 'selfieEnabled', 'selfieShareEnabled',
-  'selfieBaseUrl', 'selfieModel', 'selfieReferencePath', 'selfieOutfit', 'selfieDailyLimit', 'selfiePreviewEnabled',
+  'selfieBaseUrl', 'selfieModel', 'selfieResponseFormat', 'selfieSize', 'selfieReferencePath', 'selfieOutfit', 'selfieDailyLimit', 'selfiePreviewEnabled',
   'memoryEnabled', 'memoryCapture', 'memoryRetentionDays', 'memoryNotesInPrompt',
   'userModelInPrompt', 'workingMemoryInPrompt', 'emotionEchoEnabled',
   'musingEnabled', 'musingIdleHours', 'musingDailyCap',

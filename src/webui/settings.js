@@ -7,6 +7,7 @@ const CSS = `.fish-settings{--ink:#2c2a25;--muted:#8a8478;--accent:#427f77;--pap
 .fs-body{min-width:0;padding:21px 23px;max-height:clamp(290px,58vh,610px);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}.fs-body h3{font-size:19px;margin-bottom:14px}.fs-body h4{font-size:13px;color:var(--muted);margin:14px 0 7px}
 .fs-list{border:1px solid var(--line);background:var(--card);border-radius:12px;overflow:hidden}.fs-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px}.fs-row+.fs-row{border-top:1px solid #efe7d7}.fs-row label{font-size:13px;font-weight:600;cursor:pointer;overflow-wrap:anywhere}.fs-row small{display:block;font-size:12px;color:var(--muted);margin-top:3px;line-height:1.55}.fs-copy{min-width:0}.fs-control{display:flex;align-items:center;gap:6px;flex-shrink:0;max-width:51%}
 .fs-control :is(input:not([type=checkbox]),select,textarea){font:inherit;font-size:13px;color:var(--ink);padding:6px 8px;border-radius:7px;border:1px solid #d8cbb5;background:#faf5ea;width:175px;max-width:100%;min-width:0}.fs-control input[type=number]{width:78px}.fs-control input[type=time]{width:110px}.fs-control textarea{resize:vertical}.fish-settings button,.fish-settings summary{cursor:pointer}.fish-settings :focus-visible{outline:3px solid #c89a4b;outline-offset:2px}.fs-control input[type=checkbox]{appearance:none;width:39px;height:23px;border-radius:20px;border:1px solid #a89f90;background:#c9c2b4;cursor:pointer;margin:0;position:relative}
+.fs-control :disabled{opacity:.58;cursor:not-allowed}
 .fs-control input[type=checkbox]:before{content:"";position:absolute;top:2px;left:2px;width:17px;height:17px;border-radius:50%;background:white;box-shadow:0 1px 3px #203f3230}.fs-control input[type=checkbox]:checked{background:var(--accent);border-color:var(--accent)}.fs-control input[type=checkbox]:checked:before{left:18px}.fs-unit{color:var(--muted);white-space:nowrap;font-size:12px}
 .fs-quick{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.fs-quick .fs-row{background:var(--card);border:1px solid var(--line);border-radius:11px;align-items:flex-start;padding:13px;min-height:78px}.fs-quick .fs-row label{font-size:14px}.fs-quick .fs-control{margin-top:1px}.fs-advanced{margin-top:13px}.fs-advanced>summary{font-weight:600;padding:8px 0;color:var(--accent)}.fs-foot{border-top:1px solid var(--line);padding:10px 20px;display:flex;align-items:center;gap:9px;background:#f8f2e7}.fs-note{flex:1;color:var(--muted);font-size:12px}.fs-note.bad{color:#903d31}.fs-btn{font:inherit;font-size:13px;color:var(--ink);border:1px solid #cdbfa7;border-radius:8px;background:var(--card);padding:6px 12px}.fs-btn.primary{background:var(--accent);border-color:var(--accent);color:white}.fs-btn:disabled{opacity:.55;cursor:default}
 @container(max-width:760px){.fs-layout{grid-template-columns:1fr}.fs-nav{flex-direction:row;flex-wrap:wrap;padding:9px 12px;border-right:0;border-bottom:1px solid var(--line);gap:3px}.fs-nav button{padding:5px 9px;font-size:13px;gap:6px}.fs-nav i{width:5px;height:5px}.fs-head,.fs-body{padding:14px}.fs-quick{gap:7px}}
@@ -16,7 +17,7 @@ const sections = [
   { id: 'quick', name: '常用', color: '#52866d', keys: 'idleActivitiesEnabled proactiveEnabled biliSelfWatchEnabled idleQzoneEnabled qqChannelEnabled biliChannelEnabled' },
   { id: 'life', name: '生活与联系', color: '#b28245', keys: 'displayName idleActivitiesEnabled proactiveEnabled proactiveDailyCap quietStart quietEnd', more: 'idleWritingEnabled styleNote agendaEnabled sleepStart sleepEnd energyDecayPerHour proactiveDecision proactiveClinginess idleGateMin weatherEnabled weatherCity holidayEnabled' },
   { id: 'memory', name: '记忆', color: '#8c789c', keys: 'memoryEnabled memoryCapture memoryRetentionDays journalInPrompt', more: 'memoryNotesInPrompt userModelInPrompt workingMemoryInPrompt emotionEchoEnabled musingEnabled musingIdleHours musingDailyCap mergeEnabled mergeSimilarity mindLogLevel gitmemWorkspace gitmemReadThrough' },
-  { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq codexImageEnabled selfieEnabled selfieShareEnabled', more: 'selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled selfieBaseUrl selfieModel' },
+  { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq codexImageEnabled selfieEnabled selfieShareEnabled', more: 'selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled selfieBaseUrl selfieModel selfieResponseFormat selfieSize' },
   { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
   { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice qqGroupListenEnabled qqGroupListenIds', more: 'qqGroupListenCooldownMinutes qqGroupListenDailyLimit qqGroupListenQuietHours' },
   { id: 'media', name: '感知与联网', color: '#6d9389', keys: 'screenEnabled webSearchEnabled preferLocalMediaVision mediaAutoCaptionEnabled', more: 'screenProbeAfterMinutes screenProbeSalience screenProbeIdleLimitSeconds webSearchModel webSearchMaxSearches webSearchMaxTokens mediaCaptionBaseUrl mediaCaptionModel mediaCaptionCommand' },
@@ -32,6 +33,11 @@ const quickCopy = {
   biliChannelEnabled: ['B 站通道', '接入视频、账号和互动功能'],
 };
 const labels = { off: '关闭', summary: '摘要', shadow: '只记录', act: '允许行动', hold: '只保留意图', send: '允许联系' };
+const selfieApiFields = new Set(['selfieBaseUrl', 'selfieModel', 'selfieResponseFormat', 'selfieSize']);
+const selfieOptions = {
+  selfieResponseFormat: { auto: '自动适配', b64_json: '指定 Base64', default: '接口默认' },
+  selfieSize: { auto: '自动', '1024x1024': '方形 1024 × 1024', '1536x1024': '横图 1536 × 1024', '1024x1536': '竖图 1024 × 1536' },
+};
 const words = (s = '') => s.split(' ').filter(Boolean);
 const timeKeys = new Set(['quietStart', 'quietEnd', 'sleepStart', 'sleepEnd']);
 // 旧定时抽片参数仍保留在 config 里做兼容，但不再出现在设置页，避免误以为还在定时。
@@ -111,6 +117,7 @@ export default { panels: { settings: { async mount(ctx) {
     if (timeKeys.has(field.key) && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return '请输入有效时间';
     return '';
   }
+  const useCodex = () => draft.get('codexImageEnabled') ?? fields.get('codexImageEnabled')?.value;
   function row(field, quick) {
     const { key, schema: s } = field;
     const value = draft.has(key) ? draft.get(key) : field.value;
@@ -128,7 +135,7 @@ export default { panels: { settings: { async mount(ctx) {
       input = el('select');
       for (const v of new Set([...s.enum, value])) {
         if (v == null) continue;
-        const option = el('option', '', labels[v] || v);
+        const option = el('option', '', selfieOptions[key]?.[v] || labels[v] || v);
         option.value = v; input.append(option);
       }
       input.value = value;
@@ -148,10 +155,17 @@ export default { panels: { settings: { async mount(ctx) {
       input.value = value ?? '';
     }
     input.id = label.htmlFor;
+    if (selfieApiFields.has(key)) input.disabled = !!useCodex();
     if (hint) input.setAttribute('aria-describedby', hintNode.id);
     const change = () => {
       const v = input.type === 'checkbox' ? input.checked : input.type === 'number' && input.value !== '' ? input.valueAsNumber : input.value;
       if (Object.is(v, field.value)) draft.delete(key); else draft.set(key, v);
+      if (key === 'codexImageEnabled') {
+        for (const field of selfieApiFields) {
+          const target = body.querySelector('#fs-' + field);
+          if (target) target.disabled = v;
+        }
+      }
       if (key === 'selfieBaseUrl' || key === 'codexImageEnabled') syncSelfieKey?.(false);
       const error = validate(field, v);
       input.setAttribute('aria-invalid', String(Boolean(error)));
@@ -193,11 +207,10 @@ export default { panels: { settings: { async mount(ctx) {
     let revision = 0, configured = false, loading = false, message = '';
     const baseUrl = () => fields.get('selfieBaseUrl').value || '';
     function draw() {
-      const codex = draft.get('codexImageEnabled') ?? fields.get('codexImageEnabled')?.value;
-      if (codex) {
+      if (useCodex()) {
         input.value = '';
         input.disabled = submit.disabled = clear.disabled = true;
-        hint.textContent = '使用本机 Codex 登录，以下密钥与接口配置暂不使用。';
+        hint.textContent = '使用本机 Codex 登录，接口地址、密钥、模型、返回格式和尺寸暂不生效。';
         return;
       }
       const changed = draft.has('selfieBaseUrl');
@@ -258,7 +271,7 @@ export default { panels: { settings: { async mount(ctx) {
         const keys = categoryKeys(section).filter((k) => {
           const f = fields.get(k);
           const extra = k === 'selfieBaseUrl' ? '生图服务密钥 自拍密钥 API Key selfieKey' : '';
-          return f && [section.name, k, f.schema.title, f.schema.description, extra, ...(quickCopy[k] || [])].join(' ').toLowerCase().includes(q);
+          return f && [section.name, k, f.schema.title, f.schema.description, extra, ...Object.values(selfieOptions[k] || {}), ...(quickCopy[k] || [])].join(' ').toLowerCase().includes(q);
         });
         if (keys.length) { hits += keys.length; body.append(el('h4', '', section.name), list(keys)); }
       }

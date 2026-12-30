@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CompanionConfig } from './config.ts';
-import { generateSelfie, selfieSetupReason } from './selfie-image.ts';
+import { generateSelfie, SelfieError, selfieSetupReason } from './selfie-image.ts';
 import { imageForVision } from './channels/image-view.ts';
 import { readJson, writeJsonAtomic } from './store.ts';
 
@@ -135,6 +135,7 @@ export class SelfieAlbum {
   private options() {
     const cfg = this.ctx.cfg;
     return { codex:!!cfg.codexImageEnabled, baseUrl:cfg.selfieBaseUrl || '', model:cfg.selfieModel || '', apiKey:cfg.codexImageEnabled ? '' : this.key(),
+      responseFormat:cfg.selfieResponseFormat, size:cfg.selfieSize,
       referencePath:cfg.selfieReferencePath || '', outfit:cfg.selfieOutfit || '' };
   }
 
@@ -164,20 +165,33 @@ export class SelfieAlbum {
   hasPending() { return this.index.items.some(p => p.status === 'pending'); }
 
   async take(day: string, activity: string, scene: string, signal: AbortSignal, recentLook = '') {
-    if (!this.canTake(day)) throw new Error('本次不能生图。');
-    // 发出请求前落盘。失败、超时、进程退出一律不自动退还次数。
-    this.commit({...this.index, day, attempts: (this.index.day === day ? this.index.attempts : 0) + 1});
+    if (!this.canTake(day)) throw new SelfieError('本次不能生图。');
     this.generating = true;
+    let counted = false;
+    let saving = false;
     try {
       const opts = this.options();
-      const {bytes,mime} = await this.generate({...opts, outfit:opts.outfit.trim() || recentLook, activity, scene}, signal);
-      if (!Object.hasOwn(types,mime) || !bytes.length || signal.aborted || !this.ctx.cfg.selfieEnabled)
-        throw new Error('生成已结束。');
+      // 完成本地校验后、提交前持久化。请求一旦发出，即使超时或进程退出也不退还次数。
+      const beforeSubmit = () => {
+        if (signal.aborted || !this.ctx.cfg.selfieEnabled) throw new SelfieError('自拍已取消');
+        try {
+          this.commit({...this.index, day, attempts: (this.index.day === day ? this.index.attempts : 0) + 1});
+        } catch { throw new SelfieError('自拍次数写入失败，未提交生图请求'); }
+        counted = true;
+      };
+      const {bytes,mime} = await this.generate({...opts, outfit:opts.outfit.trim() || recentLook, activity, scene}, signal, beforeSubmit);
+      if (signal.aborted || !this.ctx.cfg.selfieEnabled) throw new SelfieError('自拍已取消');
+      if (!Object.hasOwn(types,mime) || !bytes.length) throw new SelfieError('自拍生图未返回有效图片');
+      saving = true;
       const p:Photo = {id:randomUUID().replaceAll('-',''), at:new Date().toISOString(), caption:scene, mime, status:'saved'};
       writeFileSync(this.path(p),bytes,{flag:'wx',mode:0o600});
       try { this.commit({...this.index, items:[p,...this.index.items]}); }
       catch (err) { unlinkSync(this.path(p)); throw err; }
       return p.id;
+    } catch (error) {
+      const reason = error instanceof SelfieError ? error.message
+        : saving ? '自拍生成后未能保存，请检查相册目录和磁盘空间' : '自拍生图失败';
+      throw new SelfieError(reason, counted);
     } finally { this.generating = false; }
   }
 

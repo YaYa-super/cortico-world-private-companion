@@ -75,7 +75,7 @@ import {
 } from './store.ts';
 import { WorkShelf } from './works.ts';
 import { SelfieAlbum } from './selfies.ts';
-import { drawWithCodex, generateSelfie } from './selfie-image.ts';
+import { drawWithCodex, generateSelfie, SelfieError } from './selfie-image.ts';
 import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts, startOfLocalDayMs, threadDueMs } from './time.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
@@ -4673,6 +4673,7 @@ export class CompanionWorld implements World {
       if (typeof args.scene !== 'string' || !args.scene.trim() || args.scene.length > 120
           || /https?:|[\r\n]|\[CQ:|[0-9]{6}/i.test(args.scene)) return '请只用简短的一句话描述自己的构图，别附隐私或链接。';
       this.idleOpportunity = null;
+      const startedAt = Date.now();
       try {
         const id = await this.selfies.take(day, this.state.activity, args.scene.trim(), this.visionAbort.signal, this.petLook.current());
         this.photoReview = { id, offer };
@@ -4686,9 +4687,14 @@ export class CompanionWorld implements World {
           }
         } catch { /* 预览不可用时原图已保存在相册 */ }
         return text + '没有看到成片，不要猜测画面细节。';
-      } catch {
-        this.mind('error','本次自拍未能生成或保存，不自动重试',{kind:'selfie'});
-        return '本次自拍未成功，没有可分享的新照片。已使用本次机会，不要重试或声称已拍。';
+      } catch (error) {
+        const elapsedMs = Date.now() - startedAt;
+        const reason = error instanceof SelfieError ? error.message : '自拍未能生成或保存';
+        const counted = error instanceof SelfieError ? error.counted : true;
+        const quota = counted ? '已计入今日次数' : '未计入今日次数';
+        this.mind('error', reason + '（' + elapsedMs + ' ms，' + quota + '，不自动重试）',
+          {kind:'selfie', elapsedMs, counted:Number(counted)});
+        return '本次自拍未成功，没有可分享的新照片。' + quota + '，不要重试或声称已拍。';
       }
     }
     if (typeof id !== 'string' || (review ? review.id !== id : !offer.selfie.saved.includes(id)))

@@ -5,7 +5,7 @@
 > 把 AstrBot 插件 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（中文名同样是「我会永远陪着你」）里
 > **“有自己的生活、会在合适的时候主动开口”** 这套机制，独立实现成 Coopanion 的 World 扩展。
 
-npm：`cortico-world-private-companion` · 当前 `0.14.2`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
+npm：`cortico-world-private-companion` · 当前 `0.14.3`。首次升级请先备份 `records.json`/`.bak`/`state.json`。
 
 ## 致谢与来源
 
@@ -126,7 +126,9 @@ Windows 版可在「配置 → 表达与自拍」开启「用 Codex 后台生图
 
 **闲时生成自拍**需要「闲时主动做事」。先设置兼容图片编辑的服务地址（含 `/v1`）和模型名。远程服务需要 HTTPS，单独点击「保存密钥」写入本扩展的宿主密钥，换地址后请重新设置。本机回环地址可以使用 HTTP 和免密服务。服务需要支持 `POST /images/edits` 的多部分请求，返回 `data[0].b64_json`。扩展不会下载返回的外链。
 
-- 生图可能收费，默认每天最多尝试 1 次，失败也计入，不自动重试。只向所选服务提交模型名、参考图和包含角色穿搭、当前活动、构图的提示。不会打开摄像头。留空用项目头像，自选图片需有使用授权，支持不超过 8 MiB 的 PNG、JPEG、WebP。会上传参考图原文件，建议提前移除定位等元数据。
+- 在「配置 → 表达与自拍 → 生图服务」里，自拍返回格式默认「自动适配」。中转和本机兼容接口会收到 `response_format=b64_json`，直连 `api.openai.com` 时省略该参数。接口拒绝该参数时可选「接口默认」，需要明确指定时选「指定 Base64」。尺寸默认由服务决定，也可选方形 1024×1024、横图 1536×1024、竖图 1024×1536。使用本机 Codex 时这两项不生效。
+- 生图可能收费，默认每天最多尝试 1 次。提交前发现配置或参考图错误不占次数。提交后即使超时、只收到链接或保存失败也计入，不自动重试。启用心理活动记录时，失败日志会注明原因、耗时和是否计次，不记录接口响应原文。
+- 向所选服务提交模型名、参考图、所选格式和尺寸参数，以及包含角色穿搭、当前活动、构图的提示。不会打开摄像头。留空用项目头像，自选图片需有使用授权，支持不超过 8 MiB 的 PNG、JPEG、WebP。会上传参考图原文件，建议提前移除定位等元数据。
 - 生成成功默认保存在 `private-companion/selfies/`。鱼鱼可决定留存或放弃。另行开启「让鱼鱼看自拍预览」后，支持看图的聊天模型能看到缩略图，可能增加图片用量。删除本地文件不会撤回已进入会话的预览或已发出的消息。
 - 另行开启主动联系、QQ 和「允许主动私发自拍」，绑定主人 QQ 号。鱼鱼才可以挑选一张照片，选择现在或延后最多 24 小时。发送前再检查账号、收件人、免打扰、主动上限及打扰成本。到期后等待超过 12 小时、关闭授权或换号会撤销预约。照片与配文合成一条私聊，不转发到群或空间。
 - 在「生活与记忆 → 相册」查看或删除照片、取消预约。明确成功才计入「今日主动」。回执不明会标出「结果未知」，不自动重发。
@@ -214,7 +216,7 @@ Windows 版可在「配置 → 表达与自拍」开启「用 Codex 后台生图
 ```powershell
 cd "D:\Coopanion\data\extensions"
 # package.json → dependencies 加：
-#   "cortico-world-private-companion": "^0.14.2"
+#   "cortico-world-private-companion": "^0.14.3"
 node "D:\Coopanion\resources\app\node_modules\pnpm\bin\pnpm.cjs" install --no-frozen-lockfile
 ```
 

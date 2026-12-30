@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -34,7 +34,7 @@ function setup(t: TestContext, overrides = {}) {
     Object.assign(w.state, { agenda:[], sleeping:false, energy:70, mood:55, activity:'在窗边看书' });
     w.oneBot.status = () => ({selfId:'998877', state:'online'});
     w.oneBot.call = async (...args:any[]) => { calls.push(args); return { status:'ok', retcode:0, data:{message_id:123} }; };
-    if (w.selfies) w.selfies.generate = async (options:object) => { requests.push(options); return {bytes:image, mime:'image/png'}; };
+    if (w.selfies) w.selfies.generate = async (options:object,_signal:AbortSignal,submit:()=>void) => { submit(); requests.push(options); return {bytes:image, mime:'image/png'}; };
   }
   restart();
   t.after(()=>{w.memoryStore.close(); rmSync(dir,{recursive:true,force:true});});
@@ -152,7 +152,7 @@ test('重复调用和生成报错只消耗一次额度，不泄露异常正文�
   const f=setup(t);
   await f.invite();
   let n=0;
-  f.w.selfies.generate=async()=>{ n++;throw new Error('secret-request'); };
+  f.w.selfies.generate=async(_o:unknown,_s:AbortSignal,submit:()=>void)=>{ submit(); n++;throw new Error('secret-request'); };
   await f.act('take',{scene:'越权',opportunity:'fake'});
   assert.equal(n,0);
   const res=await Promise.all([f.act('take',{scene:'窗边'}),f.act('take',{scene:'窗边'})]);
@@ -233,7 +233,7 @@ test('回执不明时不计数、不改发群或空间，跨重启也不重复�
 });
 
 test('本地联调：真实 multipart 请求、可选看图、OneBot 私发和服务端拒绝回执', { timeout:15000 }, async t=>{
-  const f=setup(t,{selfieDailyLimit:2,proactiveDecision:'gate'});
+  const f=setup(t,{selfieDailyLimit:2,selfieSize:'1536x1024',proactiveDecision:'gate'});
   const w=f.w;
   const requests:Buffer[]=[];
   const messages:any[]=[];
@@ -286,10 +286,59 @@ test('本地联调：真实 multipart 请求、可选看图、OneBot 私发和�
     await w.maybeProactive(new Date());
   }
   assert.equal(requests.length,2);
+  assert.ok(requests.every(body=>body.includes('b64_json') && body.includes('1536x1024')));
   assert.ok(requests.every(body=>body.includes(image)&&body.includes('蓝裙子')&&!body.includes('898989')));
   assert.deepEqual(messages.map(p=>p.action),['send_private_msg','send_private_msg']);
   assert.equal(messages[0].params.message[0].data.file,'base64://'+image.toString('base64'));
   assert.equal(messages[0].params.message[1].data.text,'看我的帽子');
   assert.deepEqual((await f.panel('selfies')).items.map((p:any)=>p.status),['failed','sent']);
   assert.equal((await f.panel('dashboard')).counts.proactiveToday,1);
+});
+
+test('参考图内容校验失败不会提交或占用当日次数，日志不含文件路径',async t=>{
+  const f=setup(t);
+  f.w.selfies.generate=generateSelfie;
+  const fetchMock=t.mock.method(globalThis,'fetch',async()=>{throw new Error('不得请求服务');});
+  const path=join(f.dir,'private-name.png');
+  writeFileSync(path,Buffer.alloc(50));
+  f.cfg.selfieReferencePath=path;
+  await f.invite();
+  const reply=await f.act('take',{scene:'窗边'});
+  assert.match(reply,/未计入今日次数/);
+  assert.equal(fetchMock.mock.callCount(),0);
+  assert.equal(f.w.selfies.canTake('2026-12-28'),true);
+  const log=f.w.mindLog.tail(10,'error').find((e:any)=>e.refs?.kind==='selfie');
+  assert.match(log.summary,/参考图.*未计入今日次数/);
+  assert.doesNotMatch(JSON.stringify([log,reply]),/private-name/);
+  f.restart();
+  assert.equal(f.w.selfies.canTake('2026-12-28'),true);
+});
+
+test('接口只返回外链或拒绝参数，记录可定位的原因与耗时，既不下载外链也不重试',async t=>{
+  const f=setup(t,{selfieDailyLimit:2,selfieResponseFormat:'default'});
+  f.w.selfies.generate=generateSelfie;
+  const requests:FormData[]=[];
+  t.mock.method(globalThis,'fetch',async(_url:unknown,init:RequestInit)=>{
+    requests.push(init.body as FormData);
+    return requests.length===1 ? Response.json({data:[{url:'https://example.invalid/?key=private-token'}]})
+      : Response.json({error:{message:'unsupported response_format private-token private-scene'}},{status:400});
+  });
+  for (const [i,expected] of [/HTTP 200.*链接.*b64_json/,/HTTP 400.*response_format/].entries()){
+    t.mock.timers.setTime(NOW+i*3600000);
+    await f.invite();
+    const reply=await f.act('take',{scene:'private-scene'});
+    assert.match(reply,/已计入今日次数/);
+    assert.equal(requests.length,i+1);
+    assert.equal(requests[i].get('response_format'),i===0?null:'b64_json');
+    const logs=f.w.mindLog.tail(10,'error').filter((e:any)=>e.refs?.kind==='selfie');
+    const log=logs.find((e:any)=>expected.test(e.summary));
+    assert.ok(log);
+    assert.equal(log.refs.counted,1);
+    assert.ok(log.refs.elapsedMs>=0);
+    assert.doesNotMatch(JSON.stringify([logs,reply]),/private-token|private-scene|example\.invalid/);
+    f.cfg.selfieResponseFormat='b64_json';
+  }
+  f.restart();
+  assert.equal(f.w.selfies.canTake('2026-12-28'),false);
+  assert.deepEqual((await f.panel('selfies')).items,[]);
 });

@@ -10,7 +10,20 @@ const browserPath = [process.env.EDGE_PATH, process.env.CHROME_PATH,
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
 ].find(path => path && existsSync(path));
 
-test('表达与自拍设置单独保存密钥', { skip: !browserPath }, async t => {
+test('接口自拍返回格式和尺寸默认自动，不属于实验配置', () => {
+  for (const [key, options] of Object.entries({
+    selfieResponseFormat: ['auto', 'b64_json', 'default'],
+    selfieSize: ['auto', '1024x1024', '1536x1024', '1024x1536'],
+  })) {
+    const path = 'worlds.companion.' + key;
+    const groups = COMPANION_CONFIG_GROUPS.filter(g => g.schema.properties[path]);
+    assert.deepEqual(groups.map(g => g.id), ['world:companion:memory']);
+    assert.deepEqual(groups[0].schema.properties[path].enum, options);
+    assert.equal(COMPANION_DEFAULTS[key], 'auto');
+  }
+});
+
+test('表达与自拍设置保存格式和尺寸，切换 Codex 禁用接口设置，单独保存密钥', { skip: !browserPath }, async t => {
   const browser = await puppeteer.launch({ executablePath: browserPath, headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -64,9 +77,30 @@ test('表达与自拍设置单独保存密钥', { skip: !browserPath }, async t 
   assert.match(await text(), /已配置/);
   assert.equal(await page.$eval(secret, input => input.value), '');
   assert.ok(await page.evaluate(() => document.querySelector('.fs-body').scrollWidth <= document.querySelector('.fs-body').clientWidth));
+  const format = '#fs-selfieResponseFormat';
+  const size = '#fs-selfieSize';
+  assert.equal(await page.$eval(format, s => s.value), 'auto');
+  assert.equal(await page.$eval(size, s => s.value), 'auto');
+  assert.deepEqual(await page.$eval(format, s => [...s.options].map(o => o.text)), ['自动适配', '指定 Base64', '接口默认']);
+  await page.select(format, 'b64_json');
+  await page.select(size, '1536x1024');
+  await click('保存修改');
+  assert.deepEqual(await page.evaluate(() => window.calls.find(([name]) => name === 'save')[1][0].values), {
+    'worlds.companion.selfieResponseFormat': 'b64_json',
+    'worlds.companion.selfieSize': '1536x1024',
+  });
+  for (const enabled of [true, false]) {
+    await page.click('#fs-codexImageEnabled');
+    for (const key of [format, size, '#fs-selfieBaseUrl', '#fs-selfieModel']) {
+      assert.equal(await page.$eval(key, i => i.disabled), enabled);
+    }
+    assert.equal(await page.$eval('#fs-selfieOutfit', i => i.disabled), false);
+  }
   await fill(secret, 'local-test');
   await click('记忆');
   await click('表达与自拍');
+  assert.equal(await page.$eval(format, s => s.value), 'b64_json');
+  assert.equal(await page.$eval(size, s => s.value), '1536x1024');
   assert.equal(await page.$eval(secret, input => input.value), '');
   assert.deepEqual(await writes(), []);
   await fill(secret, 'local-test');
