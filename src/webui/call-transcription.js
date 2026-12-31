@@ -12,7 +12,16 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
   choices.setAttribute('role', 'group');
   choices.setAttribute('aria-label', '转写方式');
   const local = el('button', '', '本地'), official = el('button', '', 'DeepSeek 官方');
-  choices.append(local, official);
+  const tiny = el('button', '', 'TinyASR');
+  const language = el('select');
+  language.setAttribute('aria-label','TinyASR 转写语言');
+  const languages = {'tiny-auto':'自动识别中日英','tiny-zh':'中文','tiny-ja':'日语','tiny-en':'英语'};
+  for (const [value,label] of Object.entries(languages)) {
+    const option = el('option','',label);
+    option.value = value;
+    language.append(option);
+  }
+  choices.append(local, tiny, official);
   const sources = el('div', 'fcall-asr-choices fcall-light-sources');
   sources.setAttribute('role','group');
   sources.setAttribute('aria-label','轻度回复来源');
@@ -31,7 +40,7 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
   credentials.append(field, save, check);
   const notice = el('div', 'fcall-asr-warn');
   notice.setAttribute('role', 'status');
-  box.append(el('strong','','语音转写'),choices,help,el('strong','','轻度回复'),sources,sourceHelp,
+  box.append(el('strong','','语音转写'),choices,language,help,el('strong','','轻度回复'),sources,sourceHelp,
     lock,keyInfo,credentials,notice);
   root.append(summary, box, el('style', '', `
 .fcall-asr{margin:0 14px 12px;background:#112538;border-radius:15px;color:var(--fog);font-size:12px;overflow-wrap:anywhere}
@@ -46,6 +55,7 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
 .fcall-asr-box div:empty{display:none}
 .fcall-asr-box strong:not(:first-child){border-top:1px solid #ffffff18;padding-top:10px;margin-top:4px}
 .fcall-asr-choices,.fcall-asr-key{display:flex;flex-wrap:wrap;align-items:center;gap:7px}
+.fcall-asr select{border:1px solid #ffffff36;border-radius:10px;color:#ecf8ff;background:#22394d;padding:7px;font-size:13px}
 .fcall-asr button,.fcall-asr input{font-size:12px;padding:7px 12px}
 .fcall-asr button[aria-pressed=true]{border-color:var(--mint);background:#8de1cc22;color:var(--mint)}
 .fcall-asr input{flex:1 1 126px}
@@ -54,12 +64,15 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
   privacy.before(root);
 
   let choice = 'local', source = 'host', room, locked = false, saving = false, rendered;
-  try { if (ctx.memo?.get('call-asr','local') === 'deepseek') choice = 'deepseek'; } catch { /* 默认本地 */ }
+  try {
+    const saved = ctx.memo?.get('call-asr','local');
+    if (saved === 'deepseek' || Object.hasOwn(languages,saved)) choice = saved;
+  } catch { /* 默认本地 */ }
   try { if (ctx.memo?.get('call-light-source','host') === 'deepseek') source = 'deepseek'; } catch { /* 默认当前模型 */ }
   const mode = () => room?.officialAsr ? choice : 'local';
   const lightSource = () => room?.officialAsr ? source : 'host';
   const usesKey = () => mode()==='deepseek' || lightSource()==='deepseek';
-  const ready = state => choice === 'deepseek' && state?.officialAsr
+  const ready = state => Object.hasOwn(languages,choice) ? state?.tinyReady === true : choice === 'deepseek' && state?.officialAsr
     ? state.officialAsr.ready === true : state?.asr === true;
   const reasons = {
     auth: ['密钥无效', 'DeepSeek 认证失败（401），请填写开放平台的完整 API Key，或切换到本地转写。'],
@@ -87,24 +100,32 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
       return;
     }
     const online = choice === 'deepseek';
+    const offline = Object.hasOwn(languages,choice);
     const useDirect = lightSource()==='deepseek';
     const canUse = ready(room);
     // 通话轮询和音频状态更新很频繁，避免反复写入同一份 DOM 和屏幕阅读器状态。
     const activeDirect=room.lightSource==='deepseek';
-    const signature = [online, useDirect, activeDirect, room.status, canUse, info.configured, info.dedicated, info.verified, info.reason, locked, saving].join('/');
+    const signature = [choice,room.tinyReady, useDirect, activeDirect, room.status, canUse, info.configured, info.dedicated, info.verified, info.reason, locked, saving].join('/');
     if (signature === rendered) return;
     rendered = signature;
     root.hidden = false;
-    selected.textContent = (online ? 'DeepSeek 转写' : '本地转写') + (useDirect
+    selected.textContent = (online ? 'DeepSeek 转写' : offline ? 'TinyASR · ' + languages[choice] : '本地转写') + (useDirect
       ? (room.status==='connected' && !activeDirect ? ' · 直连未开启' : ' · 自动轻度') : '');
     status.dataset.ready = String(canUse && (!online || !!info.verified));
     status.textContent = !online ? (canUse ? '可用' : '不可用') : saving ? '验证中…'
       : !info.configured ? '待填密钥' : !canUse ? reasons[info.reason]?.[0] || '不可用'
       : info.verified ? '密钥已验证' : '待验证';
-    local.setAttribute('aria-pressed', String(!online));
+    local.setAttribute('aria-pressed', String(choice==='local'));
+    tiny.hidden = room.tinyReady === undefined;
+    tiny.setAttribute('aria-pressed', String(offline));
+    language.hidden = !offline;
+    if (offline) language.value = choice;
     official.setAttribute('aria-pressed', String(online));
-    local.disabled = official.disabled = locked || saving;
-    help.textContent = online
+    language.disabled = tiny.disabled = local.disabled = official.disabled = locked || saving;
+    help.textContent = offline
+      ? (canUse ? '本机转写，不上传音频。自动识别每句话的主语言，短句可手动指定。'
+        : '请在「配置 → QQ」或「配置 → B 站」下载 TinyASR 三语包，并确认 FFmpeg 可用。')
+      : online
       ? '每段语音会发送给 DeepSeek 官方转写，按音频时长收费。' + (problem() ||
         (info.configured && !canUse ? '请检查本机 FFmpeg 是否可用。' : '验证密钥不发送录音。'))
       : '录音在本机转写，不上传音频。' + (canUse ? '' : '请先安装本地转写模型和 FFmpeg，或选择官方转写。');
@@ -135,6 +156,8 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
     onChange();
   }
   local.onclick = () => select('local');
+  tiny.onclick = () => select(language.value || 'tiny-auto');
+  language.onchange = () => select(language.value);
   official.onclick = () => select('deepseek');
   function chooseSource(value) {
     if (root.hidden || locked || saving || source===value) return;

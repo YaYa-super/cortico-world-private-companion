@@ -33,7 +33,7 @@ import { MindLog, type MindType } from './mind.ts';
 import { MEMORY_KINDS, MemoryStore, scopeKey, type MemoryKind, type MemoryRecord } from './memory-store.ts';
 import { AnniversaryBook } from './anniversaries.ts';
 import { ExpressionBook } from './expressions.ts';
-import { isGroupEvent, isHumanEvent, scopeOfEvent } from './event-filter.ts';
+import { incomingText, isGroupEvent, isHumanEvent, scopeOfEvent } from './event-filter.ts';
 import { beginRest, noteSleepInteraction } from './sleep-debt.ts';
 import type { MediaRecord } from './channels/media-store.ts';
 import { GroupListener } from './group-listen.ts';
@@ -42,8 +42,9 @@ import { OneBotChannel, type OneBotMessage } from './channels/onebot.ts';
 import { GroupChat } from './group-chat.ts';
 import { BILI_READONLY_DESIGN } from './channels/bili-read.ts';
 import { BiliLogin } from './channels/bili-login.ts';
-import { transcribeLocal, type SpeechProfile } from './channels/local-asr.ts';
-import { CallAsr, callAsrReady, checkDeepSeekCallKey, DeepSeekCallError, deepSeekCallReady,
+import { tinyVideoAudio, transcribeLocal, type SpeechProfile } from './channels/local-asr.ts';
+import { qqImage } from './channels/qq-image.ts';
+import { CallAsr, decodeCallAudio, callAsrReady, checkDeepSeekCallKey, DeepSeekCallError, deepSeekCallReady,
   transcribeDeepSeekCall, type CallCredentialFailure } from './channels/call-asr.ts';
 import { CallRoom } from './call.ts';
 import { gameInteraction } from './game-interaction.ts';
@@ -62,7 +63,8 @@ import { BiliReadClient, SubtitleMismatch, type BiliInfo } from './channels/bili
 import { BiliWatchLedger } from './channels/bili-watch.ts';
 import { TogetherBrowser, type TogetherStatus } from './channels/together.ts';
 import { futureFrame, Lookahead, PreviewModel, PreviewSource } from './channels/together-lookahead.ts';
-import { DeepSeekVoice } from './channels/deepseek-voice.ts';
+import { TinyAssets, TinyAsr, isTinyMode, tinyLanguage, tinyVersion } from './channels/tiny-asr.ts';
+import { DeepSeekVoice, decodeQqVoice } from './channels/deepseek-voice.ts';
 import { askWithWebSearch, formatWebAnswer } from './channels/web-search.ts';
 import { cropSprite, gifFrames, imageForVision, imageHasContent, montageImages, resolveFfmpeg, type ImageBlob } from './channels/image-view.ts';
 import { BLOCKED_ACTIONS, findOneBotAction, searchOneBotActions, validateActionParams } from './channels/onebot-catalog.ts';
@@ -242,6 +244,10 @@ export class CompanionWorld implements World {
     },
   });
   private readonly callAsr = new CallAsr();
+  private readonly tinyAssets:TinyAssets;
+  private readonly tinyQq:TinyAsr;
+  private readonly tinyCall:TinyAsr;
+  private readonly tinyBili:TinyAsr;
   private callOfficialCheck?: { at:number; ready:boolean };
   private callCredential?: { key:string; reason?:CallCredentialFailure };
   private callKeyRequest=0;
@@ -351,10 +357,15 @@ export class CompanionWorld implements World {
     this.ctx = ctx;
     const base = typeof ctx.dataDir === 'string' && ctx.dataDir ? ctx.dataDir : '.';
     this.dataDir = join(base, 'private-companion');
+    this.tinyAssets=new TinyAssets(this.dataDir);
+    this.tinyQq=new TinyAsr(this.tinyAssets);
+    this.tinyCall=new TinyAsr(this.tinyAssets);
+    this.tinyBili=new TinyAsr(this.tinyAssets);
     this.gomoku = new GomokuRoom(this.dataDir);
     this.chess = new ChessTables(this.dataDir);
     const asr = () => readJson<SpeechProfile | null>(join(this.dataDir, 'local-asr.json'), null);
     let audioCheck = { at: 0, ready: false };
+    let tinyCheck = { at: 0, ready: false };
     this.callRoom = new CallRoom({
       name: () => this.cfg().displayName || '大肥鱼',
       dialBlock: () => this.dialBlock(),
@@ -366,8 +377,19 @@ export class CompanionWorld implements World {
         if (Date.now() - audioCheck.at > 60_000) audioCheck = { at: Date.now(), ready: callAsrReady(asr()) };
         return audioCheck.ready;
       },
+      tinyReady: () => {
+        if (!this.tinyAssets.status().ready) return false;
+        if (Date.now() - tinyCheck.at > 60_000) tinyCheck={at:Date.now(),ready:!!resolveFfmpeg()};
+        return tinyCheck.ready;
+      },
       officialAsr: () => this.officialCallAsr(),
-      transcribe: (bytes, signal, mode) => {
+      transcribe: async (bytes, signal, mode) => {
+        if (isTinyMode(mode)) {
+          this.callAsr.close();
+          const pcm=await decodeCallAudio(bytes,signal);
+          return this.tinyCall.text(pcm,tinyLanguage(mode),signal);
+        }
+        this.tinyCall.close();
         if (mode==='deepseek') {
           this.callAsr.close();
           return this.transcribeOfficial(bytes,signal);
@@ -394,7 +416,7 @@ export class CompanionWorld implements World {
       human: text => this.roomInput('call', text),
       disconnected: () => this.roomEnded(),
       ended: info => this.roomMoment('call',info.id,callSummary(info,Date.now())),
-      close: () => this.callAsr.close(),
+      close: () => {this.callAsr.close(); this.tinyCall.close();},
     });
     this.shelf = new WorkShelf(this.dataDir);
     this.selfies = new SelfieAlbum(this.dataDir, ctx);
@@ -1104,6 +1126,10 @@ export class CompanionWorld implements World {
         { id: 'settings', title: '配置', description: '按生活场景浏览和搜索配置。' },
       ],
       invoke: (panel, method, args) => {
+        if ((panel === 'settings' || panel === 'call') && method === 'tinyAsr') {
+          if (args?.[0] === 'install') void this.tinyAssets.install(this.visionAbort.signal);
+          return this.tinyAssets.status();
+        }
         if (panel === 'call' && method === 'speechKey') {
           return this.verifyCallKey(args?.[0] as {key?:unknown;check?:unknown});
         }
@@ -1154,6 +1180,10 @@ export class CompanionWorld implements World {
             }
           }
           if (!count) return { saved: 0 };
+          for (const key of ['qqAsr','biliAsr'] as const) {
+            if (key in patch && patch[key] !== (key === 'qqAsr' ? 'deepseek' : 'whisper') && !isTinyMode(patch[key]))
+              throw Error('转写方式无效');
+          }
           const issue = validateQqGroupListenSettings(patch);
           if (issue) throw Error(issue);
           this.ctx.persist(patch);
@@ -1793,6 +1823,9 @@ export class CompanionWorld implements World {
     this.groupListener.reset();
     this.stopped = true;
     this.visionAbort.abort();
+    this.tinyQq.close();
+    this.tinyBili.close();
+    this.tinyCall.close();
     await this.drawing;
     this.photoReview = null;
     await this.visionRuntime.stop();
@@ -3685,7 +3718,7 @@ export class CompanionWorld implements World {
     if (group) this.groupListener.receive(message, route, selfId);
     if (wake && message.voiceError) this.mind('error', message.voiceError, { kind: 'stt' });
     if (wake && message.voicePaths?.length && this.cfg().qqTranscribeVoice) {
-      const heard = await this.voice.transcribe(message.voicePaths[0]!);
+      const heard = await this.transcribeQq(message.voicePaths[0]!);
       message.voiceText = heard.text || '';
       if (heard.error) this.mind('error', `语音转写失败：${heard.error}`, { kind: 'stt' });
     }
@@ -5042,22 +5075,31 @@ export class CompanionWorld implements World {
 
   private async speechSubtitles(account: BiliReadClient, bvid: string, info: BiliInfo): Promise<Subtitle[]> {
     const profile = readJson<SpeechProfile | null>(join(this.dataDir, 'local-asr.json'), null);
-    if (!profile) throw new Error('请先安装本地转写模型，详见 README 的「本地语音转写」。');
-    const key = bvid + '-' + info.cid;
+    const mode = this.cfg().biliAsr ?? 'whisper';
+    const tiny = isTinyMode(mode);
+    if (!tiny && !profile) throw new Error('请先安装本地转写模型，详见 README 的「本地语音转写」。');
+    const model = tiny ? tinyVersion + '-' + mode : profile!.modelDir;
+    const key = bvid + '-' + info.cid + (tiny ? '-' + model : '');
     const file = join(this.dataDir, 'bili', 'subtitle-asr', key + '.json');
     const saved = readJson<{model: string; lines: Subtitle[]} | null>(file, null);
-    if (saved?.model === profile.modelDir && Array.isArray(saved.lines)) return saved.lines;
+    if (saved?.model === model && Array.isArray(saved.lines)) return saved.lines;
+    if (tiny && !this.tinyAssets.status().ready) throw Error('请先在配置 → B 站下载 TinyASR 三语包。');
     let task = this.speechJobs.get(key);
     if (!task) {
       const cancel = new AbortController();
       const signal = AbortSignal.any([cancel.signal, this.visionAbort.signal]);
-      const monitor = setInterval(() => { if (!this.cfg().biliSpeechTranscription) cancel.abort(); }, 1000);
+      const changed = () => !this.cfg().biliSpeechTranscription || (this.cfg().biliAsr ?? 'whisper') !== mode;
+      const monitor = setInterval(() => { if (changed()) cancel.abort(); }, 1000);
       monitor.unref();
       task = this.withMediaSlot(async () => {
         signal.throwIfAborted();
         const audio = await account.downloadAudio(bvid, info.cid, signal);
-        const lines = await transcribeLocal(audio, profile, signal);
-        writeJsonAtomic(file, { model: profile.modelDir, lines });
+        const lines = tiny
+          ? await tinyVideoAudio(audio,signal,async path=>(await this.tinyBili.run({path},tinyLanguage(mode),signal)).lines)
+          : await transcribeLocal(audio, profile!, signal);
+        signal.throwIfAborted();
+        if (changed()) throw Error('转写设置已变更');
+        writeJsonAtomic(file, { model, lines });
         return lines;
       }).finally(() => { clearInterval(monitor); this.speechJobs.delete(key); });
       this.speechJobs.set(key, task);
@@ -5422,15 +5464,29 @@ public static class IdleCheck {
     return `文件已保存：${record.path}（${record.mime}，${record.size} 字节）。`;
   }
 
+  private async transcribeQq(path:string):Promise<{text:string;error?:string}> {
+    const mode=this.cfg().qqAsr ?? 'deepseek';
+    if (mode==='deepseek') return this.voice.transcribe(path);
+    if (!isTinyMode(mode)) return {text:'',error:'QQ 转写方式无效'};
+    if (!this.tinyAssets.status().ready) return {text:'',error:'请先在配置 → QQ 下载 TinyASR 三语包。'};
+    const signal=AbortSignal.any([this.visionAbort.signal,AbortSignal.timeout(120_000)]);
+    const decoded=await decodeQqVoice(path);
+    if ('error' in decoded) return {text:'',error:decoded.error};
+    try {
+      const text=await this.tinyQq.text(decoded.pcm,tinyLanguage(mode),signal);
+      return text ? {text} : {text:'',error:'TinyASR 未识别出文字'};
+    } catch {return {text:'',error:'TinyASR 本地转写失败或中断，未发送给云端'};}
+  }
+
   private async toolQqTranscribeVoice(args: Record<string, unknown>): Promise<string> {
     const key = trimText(args.key, 300);
     if (!key) return 'qq_transcribe_voice 需要 key。';
     const record = this.oneBot.mediaGet(key);
     if (!record) return '没有找到这条语音。';
     if (!record.mime.startsWith('audio/')) return '这不是 audio 文件。';
-    const template = this.oneBot.sttCommand();
+    const template = isTinyMode(this.cfg().qqAsr) ? '' : this.oneBot.sttCommand();
     if (!template) {
-      const local = await this.voice.transcribe(record.path);
+      const local = await this.transcribeQq(record.path);
       if (local.error) return `语音转写失败：${local.error}`;
       return local.text ? `转写：${local.text}` : '没有识别出文字。';
     }
@@ -5645,6 +5701,28 @@ public static class IdleCheck {
     if (originGroup && (targetType !== 'group' || !/^\d+$/.test(targetId)
       || targetId !== originGroup)) return '群聊只能回复当前群，未发送。';
     const text = trimText(args.text, 1000);
+    if (args.image !== undefined) {
+      if (!/^\d+$/.test(targetId) || (args.target_type !== 'group' && args.target_type !== 'private')) return '请指定正确的 QQ 号或群号。';
+      if (args.voice === true) return '图片不能同时发送语音。';
+      if (this.inGroupTurn()) return '群聊回合不可读取私人附件或本机图片，请用文字回复。';
+      const wake = this.wakeTracking;
+      const self = this.oneBot.status().selfId;
+      const dir = this.cfg().qqImageDirectory;
+      const bytes = await qqImage(args.image, dir, ref => this.host?.blobAsync ? this.host.blobAsync(ref) : this.host?.blob?.(ref));
+      if (!bytes) return '图片不可用。请使用有效的 log:、mem: 附件或授权目录内的 PNG、JPEG、GIF、WebP 图片（最多 12 MiB）。';
+      if (!this.cfg().qqChannelEnabled || dir !== this.cfg().qqImageDirectory || self !== this.oneBot.status().selfId
+        || this.inGroupTurn() || this.roomTurn.size) return '会话或设置已变化，图片未发送。';
+      const message: unknown[] = [{ type: 'image', data: { file: 'base64://' + bytes.toString('base64') } }];
+      if (text) message.push({ type: 'text', data: { text } });
+      try {
+        if (targetType === 'group') await this.oneBot.call('send_group_msg', { group_id: targetId, message }, 30_000);
+        else {
+          await this.oneBot.call('send_private_msg', { user_id: targetId, message }, 30_000);
+          this.confirmQqSpeech(wake, text || '[图片]');
+        }
+        return '已发送图片。';
+      } catch { return '图片发送未获确认，请先核对 QQ 记录，不要自动重发。'; }
+    }
     if (!targetId || !text) return 'qq_send 需要 target_id 和 text。';
     const wake = this.wakeTracking;
     try {
@@ -6248,7 +6326,7 @@ public static class IdleCheck {
       const event = this.host.store.get(c);
       if (!event || !isHumanEvent(event) || isGroupEvent(event)) continue;
       batch.push({
-        text: event.text,
+        text: incomingText(event),
         ts: event.ts,
         source: event.source,
         scope: scopeOfEvent(event),

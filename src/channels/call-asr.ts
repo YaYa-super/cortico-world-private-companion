@@ -14,7 +14,7 @@ export function callAsrReady(profile:SpeechProfile|null):profile is SpeechProfil
     && !!resolveFfmpeg();
 }
 
-function decode(audio:Buffer,signal:AbortSignal,ffmpeg=resolveFfmpeg()) {
+export function decodeCallAudio(audio:Buffer,signal:AbortSignal,ffmpeg=resolveFfmpeg()) {
   if (!ffmpeg) throw new Error('缺少 FFmpeg');
   const format=audio.subarray(0,4).toString()==='OggS' ? 'ogg' : 'webm';
   return new Promise<Buffer>((resolve,reject)=>{
@@ -101,7 +101,7 @@ export async function transcribeDeepSeekCall(audio:Buffer,key:string,cancel:Abor
   if (!ffmpeg) throw new DeepSeekCallError('缺少 FFmpeg，无法转换通话录音。');
   const signal=AbortSignal.any([cancel,AbortSignal.timeout(25_000)]);
   try {
-    const pcm=await decode(audio,signal,ffmpeg).catch(()=>{
+    const pcm=await decodeCallAudio(audio,signal,ffmpeg).catch(()=>{
       throw new DeepSeekCallError('通话录音解码失败，请重新说一句。');
     });
     signal.throwIfAborted();
@@ -149,7 +149,7 @@ export class CallAsr {
     const job=this.current=new AbortController();
     const signal=AbortSignal.any([cancel,job.signal,AbortSignal.timeout(50_000)]);
     try {
-      const pcm=await decode(audio,signal);
+      const pcm=await decodeCallAudio(audio,signal);
       signal.throwIfAborted();
       const worker=this.worker ??= this.start(profile);
       const text=await new Promise<string>((resolve,reject)=>{

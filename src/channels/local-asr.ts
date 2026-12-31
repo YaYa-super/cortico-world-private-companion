@@ -9,6 +9,22 @@ import type { Subtitle } from './bili-ocr.ts';
 
 export interface SpeechProfile { python: string; modelDir: string; device?: 'cuda' | 'cpu' }
 
+// 使用临时 PCM 文件分段读取，长视频不在 JS 堆内展开完整浮点音轨。
+export async function tinyVideoAudio(audio: Uint8Array, signal: AbortSignal,
+  recognize: (path:string)=>Promise<Subtitle[]>):Promise<Subtitle[]> {
+  const ffmpeg=resolveFfmpeg();
+  if (!ffmpeg) throw Error('找不到用于解码音轨的 FFmpeg');
+  const dir=await mkdtemp(join(tmpdir(),'coo-tiny-'));
+  try {
+    const file=join(dir,'audio.m4a'), pcm=join(dir,'speech.pcm');
+    await writeFile(file,audio,{signal});
+    await promisify(execFile)(ffmpeg,['-nostdin','-hide_banner','-loglevel','error','-protocol_whitelist','file',
+      '-f','mov','-i',file,'-vn','-t','14400','-ar','16000','-ac','1','-f','s16le',pcm],
+      {signal,windowsHide:true,timeout:180000});
+    return await recognize(pcm);
+  } finally { await rm(dir,{recursive:true,force:true,maxRetries:4}); }
+}
+
 export async function transcribeLocal(audio: Uint8Array, profile: SpeechProfile, signal: AbortSignal): Promise<Subtitle[]> {
   if (!isAbsolute(profile.python) || !isAbsolute(profile.modelDir)) throw new Error('需要本机 Python 和模型的绝对路径');
   signal.throwIfAborted();

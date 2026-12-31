@@ -390,15 +390,16 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'qq_send',
-    description: '通过 QQ 通道发文字，或设 voice=true 用已配置的 GPT-SoVITS 发送语音。target_type=private 用 QQ 号，group 用群号。',
+    description: '通过 QQ 通道发文字、图片，或设 voice=true 用已配置的 GPT-SoVITS 发送语音。target_type=private 用 QQ 号，group 用群号。',
     parameters: obj(
       {
         target_type: { type: 'string', enum: ['private', 'group'], description: '私聊或群聊' },
         target_id: { type: 'string', description: 'QQ 号或群号' },
-        text: { type: 'string', description: '要发的内容' },
+        text: { type: 'string', description: '正文，发图片时可省略或作为配文' },
+        image: { type: 'string', maxLength: 2048, description: '单张图的 log: 或 mem: 附件句柄，或用户授权输出目录中的绝对路径。仅在对方明确要求发图时使用。禁止传 Base64、网址或与 voice 同用。群聊回合只能回文字或语音。' },
         voice: { type: 'boolean', description: '明确要发 QQ 语音时设为 true，正文最多 200 字。省略时发文字。' },
       },
-      ['target_type', 'target_id', 'text'],
+      ['target_type', 'target_id'],
     ),
     tags: ['speak'],
     usage: '只有确实要主动联系/回复时才发；同一轮不要同时在桌面和 QQ 两边回。通道未启用或未连接会返回失败。',
@@ -604,7 +605,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'qq_transcribe_voice',
-    description: '转写已保存的一条 QQ 语音。有本机转写命令时优先使用，否则使用本扩展的 DeepSeek ASR。',
+    description: '转写已保存的一条 QQ 语音。选择 TinyASR 时仅本地处理。其余按原设置优先使用本机转写命令，否则使用 DeepSeek。',
     parameters: obj({ key: { type: 'string', description: '语音文件 sha256/短号/路径' } }, ['key']),
     tags: ['read'],
     usage: '用户发了语音时用；转写结果只当参考，别把错字当事实。',
@@ -862,7 +863,7 @@ export const TOOL_SUMMARIES: Record<string, string> = {
   companion_consolidate: '夜间整理：取材料或提交 0-6 条结构化记忆。',
   qq_status: '查看原生 QQ 通道状态。',
   qq_recent: '读取最近 QQ 消息。',
-  qq_send: '通过 QQ 通道发文字或语音。',
+  qq_send: '通过 QQ 通道发文字、图片或语音。',
   bili_search: '搜索 B 站视频（只读）。',
   bili_info: '读取 B 站视频信息（只读）。',
   bili_comments: '读取 B 站热评（只读）。',
@@ -883,6 +884,6 @@ export const TOOL_SUMMARIES: Record<string, string> = {
   onebot_media_note: '旧名：写图片含义。',
   onebot_media_list: '旧名：列出图片。',
   qq_view_file: '查看 QQ 文件/语音。',
-  qq_transcribe_voice: '转写 QQ 语音（本机命令或 DeepSeek）。',
+  qq_transcribe_voice: '转写 QQ 语音（TinyASR、本机命令或 DeepSeek）。',
   qq_reply: '引用回复 QQ 消息。',
 };

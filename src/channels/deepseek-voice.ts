@@ -49,6 +49,27 @@ export interface DeepSeekVoiceOptions {
   getKey: () => string;
 }
 
+export async function decodeQqVoice(path:string):Promise<{pcm:Buffer}|{error:string}> {
+  let input: Buffer;
+  try {
+    const info = await stat(path);
+    if (!info.isFile() || !info.size || info.size > MAX_VOICE_BYTES) return { error: 'QQ 语音为空或超过 12 MiB' };
+    input = await readFile(path);
+  } catch {
+    return { error: 'QQ 语音文件读取失败' };
+  }
+  const format = voiceFormat(input);
+  if (!format) return { error: 'QQ 语音解码失败，音频格式无法识别' };
+  let pcm: Buffer;
+  try {
+    pcm = format === 'silk' ? await silkPcm(input) : await ffmpegPcm(input, format);
+    if (!pcm.length || pcm.length % 2) throw new Error('PCM 为空或不完整');
+  } catch {
+    return { error: 'QQ 语音解码失败（' + (format === 'silk' ? 'SILK' : 'FFmpeg，' + format) + '）' };
+  }
+  return {pcm};
+}
+
 export class DeepSeekVoice {
   private readonly baseUrl: string;
   private readonly getKey: () => string;
@@ -61,23 +82,9 @@ export class DeepSeekVoice {
   async transcribe(path: string): Promise<{ text: string; error?: string }> {
     const key = this.getKey().trim();
     if (!key) return { text: '', error: '请配置本扩展的 COMPANION_DEEPSEEK_API_KEY' };
-    let input: Buffer;
-    try {
-      const info = await stat(path);
-      if (!info.isFile() || !info.size || info.size > MAX_VOICE_BYTES) return { text: '', error: 'QQ 语音为空或超过 12 MiB' };
-      input = await readFile(path);
-    } catch {
-      return { text: '', error: 'QQ 语音文件读取失败' };
-    }
-    const format = voiceFormat(input);
-    if (!format) return { text: '', error: 'QQ 语音解码失败，音频格式无法识别' };
-    let pcm: Buffer;
-    try {
-      pcm = format === 'silk' ? await silkPcm(input) : await ffmpegPcm(input, format);
-      if (!pcm.length || pcm.length % 2) throw new Error('PCM 为空或不完整');
-    } catch {
-      return { text: '', error: 'QQ 语音解码失败（' + (format === 'silk' ? 'SILK' : 'FFmpeg，' + format) + '）' };
-    }
+    const decoded=await decodeQqVoice(path);
+    if ("error" in decoded) return {text:"",error:decoded.error};
+    const {pcm}=decoded;
     try {
       const form = new FormData();
       form.append('file', monoWav(pcm), 'audio.wav');

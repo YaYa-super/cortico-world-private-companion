@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isTinyMode, type TinyMode } from './channels/tiny-asr.ts';
 import { DeepSeekCallError } from './channels/call-asr.ts';
 import { CallVoice } from './call-voice.ts';
 import { callReaction, type CallReaction, type LightLink, type LightSource, type RecentLine } from './call-light.ts';
@@ -17,8 +18,9 @@ interface CallServices {
   dialBlock?(): string;
   vision(): boolean;
   asr(): boolean;
+  tinyReady?(): boolean;
   officialAsr?(): { configured:boolean; dedicated:boolean; ready:boolean };
-  transcribe(bytes: Buffer, signal: AbortSignal, mode:'local'|'deepseek'): Promise<string>;
+  transcribe(bytes: Buffer, signal: AbortSignal, mode:'local'|'deepseek'|TinyMode): Promise<string>;
   voice(text: string, signal: AbortSignal): Promise<string>;
   prepareLight?(source:LightSource): Promise<LightLink>;
   lightFailed?(source:LightSource,reason:string):void;
@@ -177,7 +179,7 @@ export class CallRoom {
     return {callId:this.callId,status:this.status,mine,turn:this.turn,rev:this.rev,
       ...(dialBlock ? {dialBlock} : {}),
       name:this.services.name(),vision:this.services.vision(),asr:this.services.asr(),
-      officialAsr:this.services.officialAsr?.(),
+      officialAsr:this.services.officialAsr?.(), tinyReady:this.services.tinyReady?.(),
       camera:mine && this.camera,watch:mine && this.watch,light:mine && !!this.light,ending:this.ending,background,
       ...(mine && this.light ? {lightSource:this.lightSource} : {}),
       lookIn:ready && this.watch ? delay(this.lookAt) : null,
@@ -440,8 +442,8 @@ export class CallRoom {
     const frame=media(args.image,true);
     if (frame && (!this.camera || !this.services.vision())) throw new Error('未开启画面');
     const mode=args.asrMode ?? 'local';
-    if (audio && (text || (mode!=='local' && mode!=='deepseek'))) throw new Error('请使用文字或单独发送语音');
-    if (audio && !(mode==='deepseek' ? this.services.officialAsr?.().ready : this.services.asr())) {
+    if (audio && (text || (mode!=='local' && mode!=='deepseek' && !isTinyMode(mode)))) throw new Error('请使用文字或单独发送语音');
+    if (audio && !(mode==='deepseek' ? this.services.officialAsr?.().ready : isTinyMode(mode) ? this.services.tinyReady?.() : this.services.asr())) {
       throw new Error('所选转写服务不可用，请检查语音转写设置');
     }
     if (!text && !audio && !frame) throw new Error('没有可发送的内容');
@@ -454,7 +456,7 @@ export class CallRoom {
     this.expire(75_000,()=>{ this.cancel(); this.notice='这句等待超时，可以再说一句'; });
     try {
       if (audio) {
-        text=(await this.services.transcribe(audio,signal,mode==='deepseek' ? 'deepseek' : 'local')).trim().slice(0,800);
+        text=(await this.services.transcribe(audio,signal,mode==='deepseek' || isTinyMode(mode) ? mode : 'local')).trim().slice(0,800);
         if (signal.aborted) return;
         if (!text) throw new Error();
       }

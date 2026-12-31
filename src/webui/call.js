@@ -328,7 +328,7 @@ export default { withCallBar, panels: { call: { async mount(ctx) {
       retired = before.callId;
       if (notify) void invoke('hangup').catch(() => {});
     }
-    room = { ...idle, name: before.name, rev: before.rev, asr:before.asr, officialAsr:before.officialAsr };
+    room = { ...idle, name: before.name, rev: before.rev, asr:before.asr, tinyReady:before.tinyReady, officialAsr:before.officialAsr };
     message = reason;
     draw();
     settlePanel();

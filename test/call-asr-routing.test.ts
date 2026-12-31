@@ -11,14 +11,14 @@ import { create, defaults } from '../src/index.ts';
 
 const audio='data:audio/webm;base64,'+Buffer.from([26,69,223,163,...Array(24).fill(0)]).toString('base64');
 const owner='private-window-1', other='private-window-2';
-type Transcribe=(bytes:Buffer,signal:AbortSignal,mode:'local'|'deepseek')=>Promise<string>;
+type Transcribe=(bytes:Buffer,signal:AbortSignal,mode:'local'|'deepseek'|import('../src/channels/tiny-asr.ts').TinyMode)=>Promise<string>;
 
 async function call(t:TestContext,transcribe:Transcribe=async()=>'模拟识别') {
   t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.parse('2026-12-28T15:00:00+08:00')});
   const human:string[]=[], modes:string[]=[];
-  const ready={local:true,deepseek:true};
+  const ready={local:true,deepseek:true,tiny:false};
   const room=new CallRoom({
-    name:()=> '鲸鲸',vision:()=>false,asr:()=>ready.local,
+    name:()=> '鲸鲸',vision:()=>false,asr:()=>ready.local,tinyReady:()=>ready.tiny,
     officialAsr:()=>({configured:ready.deepseek,dedicated:false,ready:ready.deepseek}),
     transcribe:(bytes,signal,mode)=>{modes.push(mode);return transcribe(bytes,signal,mode);},
     voice:async()=>'',enqueue(){},close(){},human:text=>human.push(text),
@@ -29,6 +29,20 @@ async function call(t:TestContext,transcribe:Transcribe=async()=>'模拟识别')
   const ui=(action:string,fields={})=>room.invoke({clientId:owner,callId,action,...fields}) as Promise<any>;
   return {room,human,modes,ready,ui};
 }
+
+test('通话按句保留选中的 TinyASR 语言，未安装时不外发',async t=>{
+  const {ready,ui,modes}=await call(t);
+  await assert.rejects(ui('say',{audio,turn:0,asrMode:'tiny-auto'}),/不可用/);
+  ready.tiny=true;
+  ready.local=false;
+  ready.deepseek=false;
+  let turn=0;
+  for (const asrMode of ['tiny-auto','tiny-zh','tiny-ja','tiny-en']) {
+    const result=await ui('say',{turn,audio,asrMode});
+    turn=(await ui('interrupt',{turn:result.turn})).turn;
+  }
+  assert.deepEqual(modes,['tiny-auto','tiny-zh','tiny-ja','tiny-en']);
+});
 
 test('通话录音默认本地，明确选择官方才会外发，任一不可用都不切换到另一方',async t=>{
   const {ui,ready,modes}=await call(t);

@@ -45,6 +45,8 @@ export interface CompanionConfig {
   biliDailyComments: number;
   /** 原生 QQ：自动转写收到的语音。 */
   qqTranscribeVoice: boolean;
+  qqAsr: 'deepseek' | 'tiny-auto' | 'tiny-zh' | 'tiny-ja' | 'tiny-en';
+  qqImageDirectory: string;
   /** 旁听仅在明确列出的群生效，收消息仍受 QQ 通道接收范围限制。 */
   qqGroupListenEnabled: boolean;
   qqGroupListenIds: string;
@@ -64,6 +66,7 @@ export interface CompanionConfig {
   screenProbeIdleLimitSeconds: number;
   /** B站自己看：允许角色在闲时决定里选择发现新片或重看。 */
   biliSpeechTranscription: boolean;
+  biliAsr: 'whisper' | 'tiny-auto' | 'tiny-zh' | 'tiny-ja' | 'tiny-en';
   biliBurnedSubtitleOcr: boolean;
   biliSelfWatchEnabled: boolean;
   biliSelfWatchEveryMinutes: number;
@@ -205,6 +208,8 @@ export const COMPANION_DEFAULTS: CompanionConfig = {
   biliOwnerUid: '',
   biliDailyComments: 3,
   qqTranscribeVoice: true,
+  qqAsr: 'deepseek',
+  qqImageDirectory: '',
   qqGroupListenEnabled: false,
   qqGroupListenIds: '',
   qqGroupListenCooldownMinutes: 5,
@@ -220,6 +225,7 @@ export const COMPANION_DEFAULTS: CompanionConfig = {
   screenProbeSalience: 0.7,
   screenProbeIdleLimitSeconds: 120,
   biliSpeechTranscription: false,
+  biliAsr: 'whisper',
   biliBurnedSubtitleOcr: false,
   biliSelfWatchEnabled: false,
   biliSelfWatchEveryMinutes: 180,
@@ -394,7 +400,17 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
       'worlds.companion.qqTranscribeVoice': {
         type: 'boolean',
         title: '自动转写 QQ 语音',
-        description: '收到 QQ 语音时自动转成文字再交给角色。使用 DeepSeek ASR；关闭后只保留音频文件。',
+        description: '收到 QQ 语音时自动转成文字再交给角色。关闭后只保留音频文件。',
+      },
+      'worlds.companion.qqAsr': {
+        type: 'string', title: 'QQ 语音转写方式', 'x-hot': true,
+        enum: ['deepseek','tiny-auto','tiny-zh','tiny-ja','tiny-en'],
+        description: '默认 DeepSeek 官方。TinyASR 在本机处理，每条语音识别一种语言。',
+      },
+      'worlds.companion.qqImageDirectory': {
+        type: 'string', title: 'QQ 发图授权目录', 'x-hot': true,
+        description: '可选。只授权专用图片输出文件夹及其子目录，例如 ComfyUI 的 output。留空只允许附件句柄。',
+        'x-path': { kind: 'directory' },
       },
       'worlds.companion.qqGroupListenEnabled': {
         type: 'boolean', title: '群聊旁听', 'x-hot': true,
@@ -513,7 +529,12 @@ export const COMPANION_CONFIG_GROUP: CompanionConfigGroup = {
       },
       'worlds.companion.biliSpeechTranscription': {
         type: 'boolean', title: '无字幕时看视频',
-        description: '没有可用字幕轨时，下载音轨并在本机转写人声。需要本地 faster-whisper 模型；默认关闭。',
+        description: '没有可用字幕轨时，下载音轨并在本机转写人声。默认关闭。',
+      },
+      'worlds.companion.biliAsr': {
+        type: 'string', title: 'B 站本地转写方式', 'x-hot': true,
+        enum: ['whisper','tiny-auto','tiny-zh','tiny-ja','tiny-en'],
+        description: '默认使用已配置的 Whisper。TinyASR 每个分 P 识别一种主语言，片头语言不同可手动指定。',
       },
       'worlds.companion.biliBurnedSubtitleOcr': {
         type: 'boolean', title: '用本地视觉读画面字幕',
@@ -952,7 +973,7 @@ const MEMORY_KEYS = [
 ];
 const QQ_LISTEN_KEYS = ['qqGroupListenEnabled', 'qqGroupListenIds', 'qqGroupListenCooldownMinutes',
   'qqGroupListenDailyLimit', 'qqGroupListenQuietHours'];
-const QQ_KEYS = ['qqChannelEnabled', 'qqTranscribeVoice', 'idleQzoneEnabled', ...QQ_LISTEN_KEYS];
+const QQ_KEYS = ['qqChannelEnabled', 'qqTranscribeVoice', 'qqAsr', 'qqImageDirectory', 'idleQzoneEnabled', ...QQ_LISTEN_KEYS];
 
 /** 与设置页使用相同约束，直接调用 settings/save 也只接受合法的部分更新。 */
 export function validateQqGroupListenSettings(patch: Record<string, unknown>): string {
@@ -974,7 +995,7 @@ export function validateQqGroupListenSettings(patch: Record<string, unknown>): s
 const BILI_KEYS = [
   'biliChannelEnabled', 'biliCookieFile', 'biliInboxPushEnabled', 'biliInboxPollMinutes',
   'biliBrowserPath', 'biliReplyEnabled', 'biliInteractEnabled', 'biliOwnerUid', 'biliDailyComments',
-  'biliSpeechTranscription', 'biliBurnedSubtitleOcr', 'biliSelfWatchEnabled', 'biliSelfWatchEveryMinutes', 'biliSelfWatchTopics',
+  'biliSpeechTranscription', 'biliAsr', 'biliBurnedSubtitleOcr', 'biliSelfWatchEnabled', 'biliSelfWatchEveryMinutes', 'biliSelfWatchTopics',
   'biliSelfWatchTextDailyLimit', 'biliSelfWatchFramesDailyLimit', 'biliSelfWatchFramesCount',
   'biliSelfWatchMinMinutes', 'biliMaxVideoMinutes',
   'biliTogetherLookahead', 'biliLookaheadSec', 'biliCaptureIntervalSec', 'biliObserveIntervalSec', 'biliObserveCells',

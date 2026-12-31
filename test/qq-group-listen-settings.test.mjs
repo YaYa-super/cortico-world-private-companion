@@ -60,11 +60,16 @@ test('QQ 设置折叠展示旁听频率，编辑群号需手动保存，拒绝�
     await settings.mount({ root: document.body, signal: new AbortController().signal, guardLeave() {}, async refresh() {},
       async invoke(method, args) {
         if (method === 'fields') return fields;
+        if (method === 'tinyAsr') return { ready:true, downloading:false, progress:6 };
         if (method === 'save') return window.saved.push(args[0]);
         throw new Error('意外调用 ' + method);
       } });
     [...document.querySelectorAll('.fs-nav button')].find(b => b.innerText === 'QQ').click();
   }, readFileSync(new URL('../src/webui/settings.js', import.meta.url), 'utf8'), fields);
+  assert.deepEqual(await page.$$eval('#fs-qqAsr option',opts=>opts.map(o=>o.value)),
+    ['deepseek','tiny-auto','tiny-zh','tiny-ja','tiny-en']);
+  assert.equal(await page.$eval('#fs-qqImageDirectory',node=>node.value),'');
+  assert.match(await page.$eval('.fs-body',body=>body.innerText),/已安装/);
   assert.equal(await page.$eval('.fs-advanced', d => d.open), false);
   await page.click('.fs-advanced summary');
   assert.equal(await page.$eval('#fs-qqGroupListenDailyLimit', e => e.value), '15');

@@ -20,8 +20,8 @@ const sections = [
   { id: 'life', name: '生活与联系', color: '#b28245', keys: 'displayName idleActivitiesEnabled proactiveEnabled proactiveDailyCap quietStart quietEnd', more: 'idleWritingEnabled styleNote agendaEnabled sleepStart sleepEnd energyDecayPerHour proactiveDecision proactiveClinginess idleGateMin weatherEnabled weatherCity holidayEnabled' },
   { id: 'memory', name: '记忆', color: '#8c789c', keys: 'memoryEnabled memoryCapture memoryRetentionDays journalInPrompt', more: 'memoryNotesInPrompt userModelInPrompt workingMemoryInPrompt emotionEchoEnabled musingEnabled musingIdleHours musingDailyCap mergeEnabled mergeSimilarity mindLogLevel gitmemWorkspace gitmemReadThrough' },
   { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq codexImageEnabled selfieEnabled selfieShareEnabled', more: 'selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled selfieBaseUrl selfieModel selfieResponseFormat selfieSize' },
-  { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
-  { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice qqGroupListenEnabled qqGroupListenIds', more: 'qqGroupListenCooldownMinutes qqGroupListenDailyLimit qqGroupListenQuietHours' },
+  { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliAsr biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
+  { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice qqAsr qqImageDirectory qqGroupListenEnabled qqGroupListenIds', more: 'qqGroupListenCooldownMinutes qqGroupListenDailyLimit qqGroupListenQuietHours' },
   { id: 'media', name: '感知与联网', color: '#6d9389', keys: 'screenEnabled webSearchEnabled preferLocalMediaVision mediaAutoCaptionEnabled', more: 'screenProbeAfterMinutes screenProbeSalience screenProbeIdleLimitSeconds webSearchModel webSearchMaxSearches webSearchMaxTokens mediaCaptionBaseUrl mediaCaptionModel mediaCaptionCommand' },
   { id: 'lab', name: '实验功能', color: '#877d70', keys: 'cognitionMode heartbeatEnabled', more: 'cognitionIntervalMin cognitionContactMode heartbeatMinIdleMinutes heartbeatChancePercent' },
 ];
@@ -36,7 +36,10 @@ const quickCopy = {
 };
 const labels = { off: '关闭', summary: '摘要', shadow: '只记录', act: '允许行动', hold: '只保留意图', send: '允许联系' };
 const selfieApiFields = new Set(['selfieBaseUrl', 'selfieModel', 'selfieResponseFormat', 'selfieSize']);
-const selfieOptions = {
+const asrOptions = { deepseek: 'DeepSeek 官方', whisper: 'Whisper 本地', 'tiny-auto':'TinyASR · 自动识别',
+  'tiny-zh':'TinyASR · 中文', 'tiny-ja':'TinyASR · 日语', 'tiny-en':'TinyASR · 英语' };
+const fieldOptions = {
+  qqAsr: asrOptions, biliAsr: asrOptions,
   selfieResponseFormat: { auto: '自动适配', b64_json: '指定 Base64', default: '接口默认' },
   selfieSize: { auto: '自动', '1024x1024': '方形 1024 × 1024', '1536x1024': '横图 1536 × 1024', '1024x1536': '竖图 1024 × 1536' },
 };
@@ -98,7 +101,7 @@ return { panels: { settings: { async mount(ctx) {
     nav.append(b); navButtons.set(section.id, b);
   }
   function status(message, failed = false) {
-    note.textContent = message ?? (draft.has('qqGroupListenIds') ? '请核对群号后点击「保存修改」'
+    note.textContent = message ?? (draft.has('qqImageDirectory') ? '请核对图片授权目录后点击「保存修改」' : draft.has('qqGroupListenIds') ? '请核对群号后点击「保存修改」'
       : draft.size ? draft.size + ' 项待保存' : '当前设置已同步');
     note.classList.toggle('bad', failed);
     save.disabled = busy || !draft.size;
@@ -137,7 +140,7 @@ return { panels: { settings: { async mount(ctx) {
       input = el('select');
       for (const v of new Set([...s.enum, value])) {
         if (v == null) continue;
-        const option = el('option', '', selfieOptions[key]?.[v] || labels[v] || v);
+        const option = el('option', '', fieldOptions[key]?.[v] || labels[v] || v);
         option.value = v; input.append(option);
       }
       input.value = value;
@@ -253,11 +256,37 @@ return { panels: { settings: { async mount(ctx) {
     void request();
     return wrap;
   }
+  function tinyInstaller() {
+    const wrap = el('div', 'fs-row');
+    const copy = el('div','fs-copy'), status = el('small');
+    status.setAttribute('role','status');
+    copy.append(el('strong','','TinyASR 三语包'), status);
+    const install = button('下载', () => update(true));
+    wrap.append(copy,install);
+    async function update(start = false) {
+      install.disabled = true;
+      try {
+        const state = await ctx.invoke('tinyAsr',start ? ['install'] : []);
+        if (ctx.signal.aborted || !wrap.isConnected) return;
+        status.textContent = state.downloading ? '下载和校验中 · ' + state.progress + '/6'
+          : state.error || (state.ready ? '已安装 · QQ、B 站和视频通话共用'
+            : '中、日、英约 111 MiB，从 GitHub 下载。音频仅在本机转写。');
+        install.textContent = state.downloading ? '下载中' : state.ready ? '重新校验' : '下载';
+        install.disabled = state.downloading;
+        if (state.downloading) window.setTimeout(() => {
+          if (!ctx.signal.aborted && wrap.isConnected) void update();
+        },1200);
+      } catch { status.textContent = '读取状态失败，请重新打开配置。'; install.disabled = false; }
+    }
+    void update();
+    return wrap;
+  }
   function list(keys, quick = false) {
     const wrap = el('div', quick ? 'fs-quick' : 'fs-list');
     for (const key of keys) if (fields.has(key)) {
       wrap.append(row(fields.get(key), quick));
       if (key === 'selfieBaseUrl') wrap.append(selfieKeyRow());
+      if (key === 'qqAsr' || key === 'biliAsr') wrap.append(tinyInstaller());
     }
     return wrap;
   }
@@ -273,7 +302,7 @@ return { panels: { settings: { async mount(ctx) {
         const keys = categoryKeys(section).filter((k) => {
           const f = fields.get(k);
           const extra = k === 'selfieBaseUrl' ? '生图服务密钥 自拍密钥 API Key selfieKey' : '';
-          return f && [section.name, k, f.schema.title, f.schema.description, extra, ...Object.values(selfieOptions[k] || {}), ...(quickCopy[k] || [])].join(' ').toLowerCase().includes(q);
+          return f && [section.name, k, f.schema.title, f.schema.description, extra, ...Object.values(fieldOptions[k] || {}), ...(quickCopy[k] || [])].join(' ').toLowerCase().includes(q);
         });
         if (keys.length) { hits += keys.length; body.append(el('h4', '', section.name), list(keys)); }
       }
@@ -300,7 +329,7 @@ return { panels: { settings: { async mount(ctx) {
   }
   async function persist(auto = false) {
     // 输入到一半的群号也可能属于真实群，需等用户核对完整列表后再生效。
-    if (busy || !draft.size || (auto && draft.has('qqGroupListenIds'))) return;
+    if (busy || !draft.size || (auto && (draft.has('qqGroupListenIds') || draft.has('qqImageDirectory')))) return;
     const changes = new Map();
     for (const [k, value] of draft) {
       const f = fields.get(k), problem = validate(f, value);
@@ -2534,7 +2563,16 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
   choices.setAttribute('role', 'group');
   choices.setAttribute('aria-label', '转写方式');
   const local = el('button', '', '本地'), official = el('button', '', 'DeepSeek 官方');
-  choices.append(local, official);
+  const tiny = el('button', '', 'TinyASR');
+  const language = el('select');
+  language.setAttribute('aria-label','TinyASR 转写语言');
+  const languages = {'tiny-auto':'自动识别中日英','tiny-zh':'中文','tiny-ja':'日语','tiny-en':'英语'};
+  for (const [value,label] of Object.entries(languages)) {
+    const option = el('option','',label);
+    option.value = value;
+    language.append(option);
+  }
+  choices.append(local, tiny, official);
   const sources = el('div', 'fcall-asr-choices fcall-light-sources');
   sources.setAttribute('role','group');
   sources.setAttribute('aria-label','轻度回复来源');
@@ -2553,7 +2591,7 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
   credentials.append(field, save, check);
   const notice = el('div', 'fcall-asr-warn');
   notice.setAttribute('role', 'status');
-  box.append(el('strong','','语音转写'),choices,help,el('strong','','轻度回复'),sources,sourceHelp,
+  box.append(el('strong','','语音转写'),choices,language,help,el('strong','','轻度回复'),sources,sourceHelp,
     lock,keyInfo,credentials,notice);
   root.append(summary, box, el('style', '', `
 .fcall-asr{margin:0 14px 12px;background:#112538;border-radius:15px;color:var(--fog);font-size:12px;overflow-wrap:anywhere}
@@ -2568,6 +2606,7 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
 .fcall-asr-box div:empty{display:none}
 .fcall-asr-box strong:not(:first-child){border-top:1px solid #ffffff18;padding-top:10px;margin-top:4px}
 .fcall-asr-choices,.fcall-asr-key{display:flex;flex-wrap:wrap;align-items:center;gap:7px}
+.fcall-asr select{border:1px solid #ffffff36;border-radius:10px;color:#ecf8ff;background:#22394d;padding:7px;font-size:13px}
 .fcall-asr button,.fcall-asr input{font-size:12px;padding:7px 12px}
 .fcall-asr button[aria-pressed=true]{border-color:var(--mint);background:#8de1cc22;color:var(--mint)}
 .fcall-asr input{flex:1 1 126px}
@@ -2576,12 +2615,15 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
   privacy.before(root);
 
   let choice = 'local', source = 'host', room, locked = false, saving = false, rendered;
-  try { if (ctx.memo?.get('call-asr','local') === 'deepseek') choice = 'deepseek'; } catch { /* 默认本地 */ }
+  try {
+    const saved = ctx.memo?.get('call-asr','local');
+    if (saved === 'deepseek' || Object.hasOwn(languages,saved)) choice = saved;
+  } catch { /* 默认本地 */ }
   try { if (ctx.memo?.get('call-light-source','host') === 'deepseek') source = 'deepseek'; } catch { /* 默认当前模型 */ }
   const mode = () => room?.officialAsr ? choice : 'local';
   const lightSource = () => room?.officialAsr ? source : 'host';
   const usesKey = () => mode()==='deepseek' || lightSource()==='deepseek';
-  const ready = state => choice === 'deepseek' && state?.officialAsr
+  const ready = state => Object.hasOwn(languages,choice) ? state?.tinyReady === true : choice === 'deepseek' && state?.officialAsr
     ? state.officialAsr.ready === true : state?.asr === true;
   const reasons = {
     auth: ['密钥无效', 'DeepSeek 认证失败（401），请填写开放平台的完整 API Key，或切换到本地转写。'],
@@ -2609,24 +2651,32 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
       return;
     }
     const online = choice === 'deepseek';
+    const offline = Object.hasOwn(languages,choice);
     const useDirect = lightSource()==='deepseek';
     const canUse = ready(room);
     // 通话轮询和音频状态更新很频繁，避免反复写入同一份 DOM 和屏幕阅读器状态。
     const activeDirect=room.lightSource==='deepseek';
-    const signature = [online, useDirect, activeDirect, room.status, canUse, info.configured, info.dedicated, info.verified, info.reason, locked, saving].join('/');
+    const signature = [choice,room.tinyReady, useDirect, activeDirect, room.status, canUse, info.configured, info.dedicated, info.verified, info.reason, locked, saving].join('/');
     if (signature === rendered) return;
     rendered = signature;
     root.hidden = false;
-    selected.textContent = (online ? 'DeepSeek 转写' : '本地转写') + (useDirect
+    selected.textContent = (online ? 'DeepSeek 转写' : offline ? 'TinyASR · ' + languages[choice] : '本地转写') + (useDirect
       ? (room.status==='connected' && !activeDirect ? ' · 直连未开启' : ' · 自动轻度') : '');
     status.dataset.ready = String(canUse && (!online || !!info.verified));
     status.textContent = !online ? (canUse ? '可用' : '不可用') : saving ? '验证中…'
       : !info.configured ? '待填密钥' : !canUse ? reasons[info.reason]?.[0] || '不可用'
       : info.verified ? '密钥已验证' : '待验证';
-    local.setAttribute('aria-pressed', String(!online));
+    local.setAttribute('aria-pressed', String(choice==='local'));
+    tiny.hidden = room.tinyReady === undefined;
+    tiny.setAttribute('aria-pressed', String(offline));
+    language.hidden = !offline;
+    if (offline) language.value = choice;
     official.setAttribute('aria-pressed', String(online));
-    local.disabled = official.disabled = locked || saving;
-    help.textContent = online
+    language.disabled = tiny.disabled = local.disabled = official.disabled = locked || saving;
+    help.textContent = offline
+      ? (canUse ? '本机转写，不上传音频。自动识别每句话的主语言，短句可手动指定。'
+        : '请在「配置 → QQ」或「配置 → B 站」下载 TinyASR 三语包，并确认 FFmpeg 可用。')
+      : online
       ? '每段语音会发送给 DeepSeek 官方转写，按音频时长收费。' + (problem() ||
         (info.configured && !canUse ? '请检查本机 FFmpeg 是否可用。' : '验证密钥不发送录音。'))
       : '录音在本机转写，不上传音频。' + (canUse ? '' : '请先安装本地转写模型和 FFmpeg，或选择官方转写。');
@@ -2657,6 +2707,8 @@ function mountCallTranscription({ ctx, el, win, privacy, onChange }) {
     onChange();
   }
   local.onclick = () => select('local');
+  tiny.onclick = () => select(language.value || 'tiny-auto');
+  language.onchange = () => select(language.value);
   official.onclick = () => select('deepseek');
   function chooseSource(value) {
     if (root.hidden || locked || saving || source===value) return;
@@ -3751,7 +3803,7 @@ return { withCallBar, panels: { call: { async mount(ctx) {
       retired = before.callId;
       if (notify) void invoke('hangup').catch(() => {});
     }
-    room = { ...idle, name: before.name, rev: before.rev, asr:before.asr, officialAsr:before.officialAsr };
+    room = { ...idle, name: before.name, rev: before.rev, asr:before.asr, tinyReady:before.tinyReady, officialAsr:before.officialAsr };
     message = reason;
     draw();
     settlePanel();

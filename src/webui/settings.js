@@ -18,8 +18,8 @@ const sections = [
   { id: 'life', name: '生活与联系', color: '#b28245', keys: 'displayName idleActivitiesEnabled proactiveEnabled proactiveDailyCap quietStart quietEnd', more: 'idleWritingEnabled styleNote agendaEnabled sleepStart sleepEnd energyDecayPerHour proactiveDecision proactiveClinginess idleGateMin weatherEnabled weatherCity holidayEnabled' },
   { id: 'memory', name: '记忆', color: '#8c789c', keys: 'memoryEnabled memoryCapture memoryRetentionDays journalInPrompt', more: 'memoryNotesInPrompt userModelInPrompt workingMemoryInPrompt emotionEchoEnabled musingEnabled musingIdleHours musingDailyCap mergeEnabled mergeSimilarity mindLogLevel gitmemWorkspace gitmemReadThrough' },
   { id: 'sharing', name: '表达与自拍', color: '#b67955', keys: 'expressionLearningEnabled companionOwnerQq codexImageEnabled selfieEnabled selfieShareEnabled', more: 'selfieReferencePath selfieOutfit selfieDailyLimit selfiePreviewEnabled selfieBaseUrl selfieModel selfieResponseFormat selfieSize' },
-  { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
-  { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice qqGroupListenEnabled qqGroupListenIds', more: 'qqGroupListenCooldownMinutes qqGroupListenDailyLimit qqGroupListenQuietHours' },
+  { id: 'bili', name: 'B 站', color: '#b57487', keys: 'biliChannelEnabled biliSpeechTranscription biliAsr biliBurnedSubtitleOcr biliSelfWatchEnabled biliSelfWatchTopics biliSelfWatchEveryMinutes biliSelfWatchTextDailyLimit biliSelfWatchFramesDailyLimit', more: 'biliReplyEnabled biliInteractEnabled biliOwnerUid biliDailyComments biliSelfWatchFramesCount biliSelfWatchMinMinutes biliMaxVideoMinutes biliInboxPushEnabled biliInboxPollMinutes biliTogetherLookahead biliLookaheadSec biliCaptureIntervalSec biliObserveIntervalSec biliObserveCells biliBrowserPath biliCookieFile' },
+  { id: 'qq', name: 'QQ', color: '#6388aa', keys: 'qqChannelEnabled idleQzoneEnabled qqTranscribeVoice qqAsr qqImageDirectory qqGroupListenEnabled qqGroupListenIds', more: 'qqGroupListenCooldownMinutes qqGroupListenDailyLimit qqGroupListenQuietHours' },
   { id: 'media', name: '感知与联网', color: '#6d9389', keys: 'screenEnabled webSearchEnabled preferLocalMediaVision mediaAutoCaptionEnabled', more: 'screenProbeAfterMinutes screenProbeSalience screenProbeIdleLimitSeconds webSearchModel webSearchMaxSearches webSearchMaxTokens mediaCaptionBaseUrl mediaCaptionModel mediaCaptionCommand' },
   { id: 'lab', name: '实验功能', color: '#877d70', keys: 'cognitionMode heartbeatEnabled', more: 'cognitionIntervalMin cognitionContactMode heartbeatMinIdleMinutes heartbeatChancePercent' },
 ];
@@ -34,7 +34,10 @@ const quickCopy = {
 };
 const labels = { off: '关闭', summary: '摘要', shadow: '只记录', act: '允许行动', hold: '只保留意图', send: '允许联系' };
 const selfieApiFields = new Set(['selfieBaseUrl', 'selfieModel', 'selfieResponseFormat', 'selfieSize']);
-const selfieOptions = {
+const asrOptions = { deepseek: 'DeepSeek 官方', whisper: 'Whisper 本地', 'tiny-auto':'TinyASR · 自动识别',
+  'tiny-zh':'TinyASR · 中文', 'tiny-ja':'TinyASR · 日语', 'tiny-en':'TinyASR · 英语' };
+const fieldOptions = {
+  qqAsr: asrOptions, biliAsr: asrOptions,
   selfieResponseFormat: { auto: '自动适配', b64_json: '指定 Base64', default: '接口默认' },
   selfieSize: { auto: '自动', '1024x1024': '方形 1024 × 1024', '1536x1024': '横图 1536 × 1024', '1024x1536': '竖图 1024 × 1536' },
 };
@@ -96,7 +99,7 @@ export default { panels: { settings: { async mount(ctx) {
     nav.append(b); navButtons.set(section.id, b);
   }
   function status(message, failed = false) {
-    note.textContent = message ?? (draft.has('qqGroupListenIds') ? '请核对群号后点击「保存修改」'
+    note.textContent = message ?? (draft.has('qqImageDirectory') ? '请核对图片授权目录后点击「保存修改」' : draft.has('qqGroupListenIds') ? '请核对群号后点击「保存修改」'
       : draft.size ? draft.size + ' 项待保存' : '当前设置已同步');
     note.classList.toggle('bad', failed);
     save.disabled = busy || !draft.size;
@@ -135,7 +138,7 @@ export default { panels: { settings: { async mount(ctx) {
       input = el('select');
       for (const v of new Set([...s.enum, value])) {
         if (v == null) continue;
-        const option = el('option', '', selfieOptions[key]?.[v] || labels[v] || v);
+        const option = el('option', '', fieldOptions[key]?.[v] || labels[v] || v);
         option.value = v; input.append(option);
       }
       input.value = value;
@@ -251,11 +254,37 @@ export default { panels: { settings: { async mount(ctx) {
     void request();
     return wrap;
   }
+  function tinyInstaller() {
+    const wrap = el('div', 'fs-row');
+    const copy = el('div','fs-copy'), status = el('small');
+    status.setAttribute('role','status');
+    copy.append(el('strong','','TinyASR 三语包'), status);
+    const install = button('下载', () => update(true));
+    wrap.append(copy,install);
+    async function update(start = false) {
+      install.disabled = true;
+      try {
+        const state = await ctx.invoke('tinyAsr',start ? ['install'] : []);
+        if (ctx.signal.aborted || !wrap.isConnected) return;
+        status.textContent = state.downloading ? '下载和校验中 · ' + state.progress + '/6'
+          : state.error || (state.ready ? '已安装 · QQ、B 站和视频通话共用'
+            : '中、日、英约 111 MiB，从 GitHub 下载。音频仅在本机转写。');
+        install.textContent = state.downloading ? '下载中' : state.ready ? '重新校验' : '下载';
+        install.disabled = state.downloading;
+        if (state.downloading) window.setTimeout(() => {
+          if (!ctx.signal.aborted && wrap.isConnected) void update();
+        },1200);
+      } catch { status.textContent = '读取状态失败，请重新打开配置。'; install.disabled = false; }
+    }
+    void update();
+    return wrap;
+  }
   function list(keys, quick = false) {
     const wrap = el('div', quick ? 'fs-quick' : 'fs-list');
     for (const key of keys) if (fields.has(key)) {
       wrap.append(row(fields.get(key), quick));
       if (key === 'selfieBaseUrl') wrap.append(selfieKeyRow());
+      if (key === 'qqAsr' || key === 'biliAsr') wrap.append(tinyInstaller());
     }
     return wrap;
   }
@@ -271,7 +300,7 @@ export default { panels: { settings: { async mount(ctx) {
         const keys = categoryKeys(section).filter((k) => {
           const f = fields.get(k);
           const extra = k === 'selfieBaseUrl' ? '生图服务密钥 自拍密钥 API Key selfieKey' : '';
-          return f && [section.name, k, f.schema.title, f.schema.description, extra, ...Object.values(selfieOptions[k] || {}), ...(quickCopy[k] || [])].join(' ').toLowerCase().includes(q);
+          return f && [section.name, k, f.schema.title, f.schema.description, extra, ...Object.values(fieldOptions[k] || {}), ...(quickCopy[k] || [])].join(' ').toLowerCase().includes(q);
         });
         if (keys.length) { hits += keys.length; body.append(el('h4', '', section.name), list(keys)); }
       }
@@ -298,7 +327,7 @@ export default { panels: { settings: { async mount(ctx) {
   }
   async function persist(auto = false) {
     // 输入到一半的群号也可能属于真实群，需等用户核对完整列表后再生效。
-    if (busy || !draft.size || (auto && draft.has('qqGroupListenIds'))) return;
+    if (busy || !draft.size || (auto && (draft.has('qqGroupListenIds') || draft.has('qqImageDirectory')))) return;
     const changes = new Map();
     for (const [k, value] of draft) {
       const f = fields.get(k), problem = validate(f, value);

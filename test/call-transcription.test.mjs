@@ -121,6 +121,18 @@ test('通话转写选择只保留模式，凭据单独提交，切换、折叠�
   assert.equal((await state()).key,'');
   assert.equal(await page.$eval('details',node=>node.open),false);
 
+  await setup('https://test.invalid','tiny-ja');
+  await supported();
+  await page.evaluate(()=>{ room.tinyReady=true;ctrl.update(room,false); });
+  await open();
+  assert.equal((await state()).mode,'tiny-ja');
+  assert.equal((await state()).ready,true);
+  await page.select('select','tiny-en');
+  assert.deepEqual((await state()).stored,[['call-asr','tiny-en']]);
+  assert.deepEqual((await state()).ops,[]);
+  await page.click('.fcall-asr-choices button:first-child');
+  assert.equal((await state()).mode,'local');
+
   await setup('http://test.invalid','deepseek');
   assert.equal((await state()).mode,'local');
   await supported();
